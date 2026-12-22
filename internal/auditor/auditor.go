@@ -218,18 +218,19 @@ func parseEnvelopeOrVerdict(obj map[string]json.RawMessage, full []byte) (LLMVer
 			return LLMVerdict{}, errors.New("LLM envelope reported is_error=true")
 		}
 	}
-
-	if so, ok := obj["structured_output"]; ok {
-		soTrim := bytes.TrimSpace(so)
-		if len(soTrim) > 0 && !bytes.Equal(soTrim, []byte("null")) {
-			return parseNestedJSONPayload(soTrim)
+	if rawErr, ok := obj["error"]; ok {
+		errTrim := bytes.TrimSpace(rawErr)
+		if len(errTrim) > 0 && !bytes.Equal(errTrim, []byte("null")) && !bytes.Equal(errTrim, []byte(`""`)) && !bytes.Equal(errTrim, []byte("false")) {
+			return LLMVerdict{}, fmt.Errorf("LLM envelope reported error: %s", string(errTrim))
 		}
 	}
 
-	if res, ok := obj["result"]; ok {
-		resTrim := bytes.TrimSpace(res)
-		if len(resTrim) > 0 && !bytes.Equal(resTrim, []byte("null")) {
-			return parseNestedJSONPayload(resTrim)
+	for _, key := range []string{"structured_output", "result", "response", "text", "output"} {
+		if val, ok := obj[key]; ok {
+			valTrim := bytes.TrimSpace(val)
+			if len(valTrim) > 0 && !bytes.Equal(valTrim, []byte("null")) {
+				return parseNestedJSONPayload(valTrim)
+			}
 		}
 	}
 

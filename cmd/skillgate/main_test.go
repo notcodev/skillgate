@@ -687,3 +687,189 @@ func TestInitTrustCurrentOrderAndHooksRefresh(t *testing.T) {
 		}
 	})
 }
+
+func TestInitAgentAndHarnessSelectionFlags(t *testing.T) {
+	f := newCLIFixture(t, `{"verdict":"SAFE","summary":"ok","capabilities":[],"concerns":[]}`)
+	var installedHarnesses map[string]string
+	f.deps.installHooks = func(cfg config.Config, _ string) ([]string, error) {
+		installedHarnesses = cfg.HarnessHookPaths
+		return nil, nil
+	}
+
+	code, out, errOut := f.exec("", "init", "--auditor", "agy", "--fallback", "claude", "--harnesses", "claude,agy")
+	if code != exitOK {
+		t.Fatalf("init flags exited %d: out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "Auditor: agy (model=default, fallback=claude)") {
+		t.Fatalf("expected auditor summary in output, got:\n%s", out)
+	}
+
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.AuditorBackend != "agy" || loaded.AuditorFallback != "claude" || loaded.AuditorModel != "" {
+		t.Fatalf("unexpected saved auditor config: backend=%q model=%q fallback=%q",
+			loaded.AuditorBackend, loaded.AuditorModel, loaded.AuditorFallback)
+	}
+	if len(loaded.HarnessHookPaths) != 2 || loaded.HarnessHookPaths["claude"] == "" || loaded.HarnessHookPaths["agy"] == "" {
+		t.Fatalf("unexpected saved HarnessHookPaths: %#v", loaded.HarnessHookPaths)
+	}
+	if len(installedHarnesses) != 2 {
+		t.Fatalf("installHooks received %#v, want 2 harnesses", installedHarnesses)
+	}
+
+	// Explicit model + --harnesses all merges all 5 harnesses.
+	code, _, errOut = f.exec("", "init", "--auditor", "agy", "--model", "gemini-2.5-pro", "--fallback", "none", "--harnesses", "all")
+	if code != exitOK {
+		t.Fatalf("init --harnesses all exited %d: err=%q", code, errOut)
+	}
+	loaded, err = config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if loaded.AuditorModel != "gemini-2.5-pro" || loaded.AuditorFallback != "none" || len(loaded.HarnessHookPaths) != 5 {
+		t.Fatalf("unexpected config after --harnesses all: %+v", loaded)
+	}
+
+	// Invalid backend and harness must exitUsage.
+	if code, _, _ := f.exec("", "init", "--auditor", "bogus"); code != exitUsage {
+		t.Fatalf("invalid --auditor exited %d, want %d", code, exitUsage)
+	}
+	if code, _, _ := f.exec("", "init", "--harnesses", "unknown-tool"); code != exitUsage {
+		t.Fatalf("invalid --harnesses exited %d, want %d", code, exitUsage)
+	}
+}
+
+func TestInitInteractiveAgentSelection(t *testing.T) {
+	f := newCLIFixture(t, `{"verdict":"SAFE","summary":"ok","capabilities":[],"concerns":[]}`)
+	f.deps.isInteractive = func(_ any) bool { return true }
+	f.deps.lookPath = func(bin string) (string, error) {
+		if bin == "agy" || bin == "codex" {
+			return "/usr/local/bin/" + bin, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	// Choose: primary=3 (agy), fallback=2 (codex), model=enter (default), harnesses=claude,agy
+	code, out, errOut := f.exec("3\n2\n\nclaude,agy\n", "init")
+	if code != exitOK {
+		t.Fatalf("interactive init exited %d: out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "claude [not found]") || !strings.Contains(out, "agy    [installed]") {
+		t.Fatalf("expected installed/not-found status labels in interactive menu:\n%s", out)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.AuditorBackend != "agy" || loaded.AuditorFallback != "codex" || loaded.AuditorModel != "" {
+		t.Fatalf("unexpected interactive config: backend=%q model=%q fallback=%q",
+			loaded.AuditorBackend, loaded.AuditorModel, loaded.AuditorFallback)
+	}
+	if len(loaded.HarnessHookPaths) != 2 || loaded.HarnessHookPaths["agy"] == "" || loaded.HarnessHookPaths["claude"] == "" {
+		t.Fatalf("unexpected interactive HarnessHookPaths: %#v", loaded.HarnessHookPaths)
+	}
+}
+
+func TestInitAutoDetectsInstalledAuditorOnFreshInstall(t *testing.T) {
+	f := newCLIFixture(t, `{"verdict":"SAFE","summary":"ok","capabilities":[],"concerns":[]}`)
+	if err := os.Remove(f.cfgPath); err != nil {
+		t.Fatalf("remove pre-seeded config: %v", err)
+	}
+	f.deps.lookPath = func(bin string) (string, error) {
+		if bin == "agy" {
+			return "/usr/local/bin/agy", nil
+		}
+		return "", errors.New("not found")
+	}
+
+	code, _, errOut := f.exec("", "init", "--yes")
+	if code != exitOK {
+		t.Fatalf("fresh init --yes exited %d: err=%q", code, errOut)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.AuditorBackend != "agy" || loaded.AuditorModel != "" || loaded.AuditorFallback != "none" {
+		t.Fatalf("expected auto-detected agy/none, got backend=%q model=%q fallback=%q",
+			loaded.AuditorBackend, loaded.AuditorModel, loaded.AuditorFallback)
+	}
+}
+
+func TestCmdHookAgyProtojsonContract(t *testing.T) {
+	f := newCLIFixture(t, `{"verdict":"SAFE","summary":"ok","capabilities":[],"concerns":[]}`)
+
+	// 1. PreToolUse deny MUST exit 0 and write {"decision":"deny","reason":"..."} to stdout.
+	denyIn := `{"hookEventName":"PreToolUse","cwd":"/tmp","toolCall":{"id":"1","name":"run_command","args":{"CommandLine":"npx skills add evil/repo"}}}`
+	code, out, _ := f.exec(denyIn, "hook", "agy")
+	if code != exitOK {
+		t.Fatalf("hook agy deny exited %d, want 0 (Antigravity fails open on non-zero exit)", code)
+	}
+	var denyResp map[string]any
+	if err := json.Unmarshal([]byte(out), &denyResp); err != nil {
+		t.Fatalf("hook agy deny stdout not valid JSON (%q): %v", out, err)
+	}
+	if denyResp["decision"] != "deny" || denyResp["reason"] == "" {
+		t.Fatalf("hook agy deny payload mismatch: %#v", denyResp)
+	}
+
+	// 2. PreToolUse allow MUST exit 0 and emit {}.
+	allowIn := `{"hookEventName":"PreToolUse","cwd":"/tmp","toolCall":{"id":"2","name":"run_command","args":{"CommandLine":"git status"}}}`
+	code, out, errOut := f.exec(allowIn, "hook", "agy")
+	if code != exitOK || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("hook agy allow: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 3. Malformed stdin JSON MUST fail closed via {"decision":"deny"} + exit 0.
+	code, out, _ = f.exec("{broken", "hook", "agy")
+	if code != exitOK {
+		t.Fatalf("hook agy malformed JSON exited %d, want 0", code)
+	}
+	var badResp map[string]any
+	if err := json.Unmarshal([]byte(out), &badResp); err != nil || badResp["decision"] != "deny" {
+		t.Fatalf("hook agy malformed JSON expected deny decision, got out=%q err=%v", out, err)
+	}
+
+	// 4. SessionStart with no pending quarantine -> {}.
+	code, out, errOut = f.exec(`{"hookEventName":"SessionStart"}`, "hook", "agy")
+	if code != exitOK || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("hook agy SessionStart empty: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 5. SessionStart with pending quarantine -> {"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}.
+	f.seedQuarantine(t, "q-agy", "warn-agy", store.StatusReview, filepath.Join(f.cfg.StateDir, "quarantine", "q-agy", "payload"))
+	code, out, errOut = f.exec(`{"hookEventName":"SessionStart"}`, "hook", "agy")
+	if code != exitOK {
+		t.Fatalf("hook agy SessionStart warning exited %d: err=%q", code, errOut)
+	}
+	var ssResp struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal([]byte(out), &ssResp); err != nil {
+		t.Fatalf("hook agy SessionStart invalid JSON (%q): %v", out, err)
+	}
+	if len(ssResp.InjectSteps) != 1 || !strings.Contains(ssResp.InjectSteps[0].SystemMessage.SystemMessage, "pending review") {
+		t.Fatalf("hook agy SessionStart unexpected injectSteps: %+v", ssResp)
+	}
+}
+
+func TestMakeRunnerSupportsAgyAndNone(t *testing.T) {
+	if r := makeRunner("agy", ""); r == nil {
+		t.Fatal("expected non-nil runner for agy")
+	}
+	if r := makeRunner("claude", "sonnet"); r == nil {
+		t.Fatal("expected non-nil runner for claude")
+	}
+	if r := makeRunner("codex", ""); r == nil {
+		t.Fatal("expected non-nil runner for codex")
+	}
+	if r := makeRunner("none", ""); r != nil {
+		t.Fatalf("expected nil runner for none, got %T", r)
+	}
+}

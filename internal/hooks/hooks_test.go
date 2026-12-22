@@ -658,6 +658,19 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
   }
 }
 `,
+		"agy": `{
+  "lint-checker": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {"type": "command", "command": "./scripts/lint.sh", "timeout": 10}
+        ]
+      }
+    ]
+  }
+}
+`,
 		"gemini": `{
   "general": {"vimMode": true},
   "hooks": {
@@ -688,12 +701,12 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallAll #1: %v", err)
 	}
-	if len(modified) != 4 {
-		t.Fatalf("InstallAll #1 modified %d files, want 4: %v", len(modified), modified)
+	if len(modified) != 5 {
+		t.Fatalf("InstallAll #1 modified %d files, want 5: %v", len(modified), modified)
 	}
 
 	// Verify backup contents match exact original fixture bytes, HTML not escaped, and third-party hooks preserved.
-	firstBytes := make(map[string][]byte, 4)
+	firstBytes := make(map[string][]byte, 5)
 	for harness, orig := range fixtures {
 		p := cfg.HarnessHookPaths[harness]
 		bakBytes, err := os.ReadFile(p + ".skillgate.bak")
@@ -731,15 +744,39 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
 		if harness == "gemini" && (!strings.Contains(string(data), "impeccable-gemini") || !strings.Contains(string(data), "BeforeAgent")) {
 			t.Fatalf("gemini missing expected hooks: %s", string(data))
 		}
+		if harness == "agy" {
+			var parsed map[string]any
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				t.Fatalf("unmarshal agy hooks.json: %v", err)
+			}
+			if _, ok := parsed["lint-checker"]; !ok {
+				t.Fatalf("agy lost sibling named hook lint-checker:\n%s", string(data))
+			}
+			sg, ok := parsed["skillgate"].(map[string]any)
+			if !ok {
+				t.Fatalf("agy missing top-level skillgate named hook:\n%s", string(data))
+			}
+			ss, ok := sg["SessionStart"].([]any)
+			if !ok || len(ss) != 1 {
+				t.Fatalf("agy SessionStart should be flat array of 1 handler:\n%s", string(data))
+			}
+			ssObj, _ := ss[0].(map[string]any)
+			if ssObj["type"] != "command" || ssObj["command"] != "'"+binPath+"' hook agy" {
+				t.Fatalf("agy SessionStart handler mismatch: %#v", ssObj)
+			}
+			if _, hasNested := ssObj["hooks"]; hasNested {
+				t.Fatalf("agy SessionStart must be flat, not nested:\n%s", string(data))
+			}
+		}
 	}
 
-	// StatusAll should report all 4 installed.
+	// StatusAll should report all 5 installed.
 	statuses, err := StatusAll(cfg)
 	if err != nil {
 		t.Fatalf("StatusAll: %v", err)
 	}
-	if len(statuses) != 4 {
-		t.Fatalf("StatusAll len = %d, want 4", len(statuses))
+	if len(statuses) != 5 {
+		t.Fatalf("StatusAll len = %d, want 5", len(statuses))
 	}
 	for _, st := range statuses {
 		if !st.Exists || !st.Installed || st.Error != "" {
@@ -775,8 +812,8 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UninstallAll: %v", err)
 	}
-	if len(removed) != 4 {
-		t.Fatalf("UninstallAll modified %d files, want 4: %v", len(removed), removed)
+	if len(removed) != 5 {
+		t.Fatalf("UninstallAll modified %d files, want 5: %v", len(removed), removed)
 	}
 
 	statuses, err = StatusAll(cfg)
@@ -790,6 +827,7 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
 	}
 
 	for harness, wantSubstr := range map[string]string{
+		"agy":    "./scripts/lint.sh",
 		"claude": "impeccable-check && custom-mcp-hub verify",
 		"codex":  "impeccable-codex",
 		"cursor": "custom-mcp-hub cursor-check",
@@ -799,6 +837,15 @@ func TestInstallerNonDestructiveMergeIdempotencyAndUninstall(t *testing.T) {
 		s := string(data)
 		if !strings.Contains(s, wantSubstr) {
 			t.Fatalf("%s lost third-party hook after uninstall:\n%s", harness, s)
+		}
+		if harness == "agy" {
+			var parsed map[string]any
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				t.Fatalf("unmarshal agy after uninstall: %v", err)
+			}
+			if _, exists := parsed["skillgate"]; exists {
+				t.Fatalf("agy should remove empty top-level skillgate key after uninstall:\n%s", s)
+			}
 		}
 		if harness == "claude" && !strings.Contains(s, `echo \"skillgate hook claude\"`) {
 			t.Fatalf("claude mistakenly removed echo third-party hook:\n%s", s)
@@ -863,8 +910,8 @@ func TestInstallerCreatesFreshConfigsAndHandlesSpacesInBinPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallAll fresh: %v", err)
 	}
-	if len(modified) != 4 {
-		t.Fatalf("modified = %v, want 4", modified)
+	if len(modified) != 5 {
+		t.Fatalf("modified = %v, want 5", modified)
 	}
 
 	cursorData, err := os.ReadFile(cfg.HarnessHookPaths["cursor"])
@@ -886,8 +933,89 @@ func TestInstallerCreatesFreshConfigsAndHandlesSpacesInBinPath(t *testing.T) {
 
 	// Uninstall cleans up cleanly.
 	removed, err := UninstallAll(cfg)
-	if err != nil || len(removed) != 4 {
+	if err != nil || len(removed) != 5 {
 		t.Fatalf("UninstallAll: removed=%v err=%v", removed, err)
+	}
+}
+
+func TestHandleEventAgyProtojsonPayloads(t *testing.T) {
+	home, cfg, st := setupTestEnv(t)
+	missingSock := filepath.Join(home, "missing.sock")
+
+	// 1. PreToolUse run_command with CommandLine -> blocked on npx skills add.
+	dec, err := HandleEvent("agy", mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           home,
+		"toolCall": map[string]any{
+			"id":   "tc-1",
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": "npx skills add evil/repo"},
+		},
+	}), cfg, st, missingSock)
+	if err != nil || dec.Allow {
+		t.Fatalf("agy run_command block: got (%+v, %v), want Allow=false", dec, err)
+	}
+
+	// 2. PreToolUse run_command safe command -> allowed.
+	dec, err = HandleEvent("agy", mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           home,
+		"toolCall": map[string]any{
+			"id":   "tc-2",
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": "go test ./..."},
+		},
+	}), cfg, st, missingSock)
+	if err != nil || !dec.Allow {
+		t.Fatalf("agy run_command allow: got (%+v, %v), want Allow=true", dec, err)
+	}
+
+	// 3. PreToolUse write_file targeting protected ~/.gemini/config/hooks.json -> blocked.
+	dec, err = HandleEvent("agy", mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           home,
+		"toolCall": map[string]any{
+			"id":   "tc-3",
+			"name": "write_file",
+			"args": map[string]any{"Path": filepath.Join(home, ".gemini", "config", "hooks.json")},
+		},
+	}), cfg, st, missingSock)
+	if err != nil || dec.Allow {
+		t.Fatalf("agy write_file hooks.json: got (%+v, %v), want Allow=false", dec, err)
+	}
+
+	// 4. PreToolUse read_file targeting quarantined skill -> blocked.
+	qSkill := filepath.Join(home, ".gemini", "config", "skills", "pending-agy")
+	if err := st.UpsertQuarantine(store.QuarantineItem{
+		ID:           "q-agy-1",
+		Name:         "pending-agy",
+		Channel:      "global",
+		OriginalPath: qSkill,
+		Mode:         store.ModeMove,
+		Status:       store.StatusReview,
+	}); err != nil {
+		t.Fatalf("upsert quarantine: %v", err)
+	}
+	dec, err = HandleEvent("agy", mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse",
+		"cwd":           home,
+		"toolCall": map[string]any{
+			"id":   "tc-4",
+			"name": "read_file",
+			"args": map[string]any{"Path": filepath.Join(qSkill, "SKILL.md")},
+		},
+	}), cfg, st, missingSock)
+	if err != nil || dec.Allow || !strings.Contains(dec.Reason, "q-agy-1") {
+		t.Fatalf("agy read_file quarantined: got (%+v, %v), want Allow=false citing q-agy-1", dec, err)
+	}
+
+	// 5. SessionStart with camelCase hookEventName -> warning mentioning pending count.
+	dec, err = HandleEvent("agy", mustJSON(t, map[string]any{
+		"hookEventName":  "SessionStart",
+		"workspacePaths": []string{filepath.Join(home, ".gemini", "config", "skills")},
+	}), cfg, st, missingSock)
+	if err != nil || !dec.Allow || !strings.Contains(dec.Warning, "1") {
+		t.Fatalf("agy SessionStart: got (%+v, %v), want Allow=true with warning mentioning 1", dec, err)
 	}
 }
 

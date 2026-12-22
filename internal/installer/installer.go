@@ -368,14 +368,22 @@ func resolveTargets(homeDir string, rawTargets []string) ([]string, []string, er
 	}
 
 	dirs := make([]string, 0, len(targets))
+	seenDirs := make(map[string]bool, len(targets))
+	resolvedTargets := make([]string, 0, len(targets))
 	for _, t := range targets {
 		dir, err := targetDirForHarness(homeDir, t)
 		if err != nil {
 			return nil, nil, err
 		}
-		dirs = append(dirs, dir)
+		cleanDir := filepath.Clean(dir)
+		if seenDirs[cleanDir] {
+			continue
+		}
+		seenDirs[cleanDir] = true
+		resolvedTargets = append(resolvedTargets, t)
+		dirs = append(dirs, cleanDir)
 	}
-	return targets, dirs, nil
+	return resolvedTargets, dirs, nil
 }
 
 func targetDirForHarness(homeDir, harness string) (string, error) {
@@ -384,12 +392,12 @@ func targetDirForHarness(homeDir, harness string) (string, error) {
 		return filepath.Join(homeDir, ".agents", "skills"), nil
 	case "claude":
 		return filepath.Join(homeDir, ".claude", "skills"), nil
-	case "gemini":
+	case "gemini", "agy":
 		return filepath.Join(homeDir, ".gemini", "config", "skills"), nil
 	case "codex":
 		return filepath.Join(homeDir, ".codex", "skills"), nil
 	default:
-		return "", fmt.Errorf("unsupported target harness %q (expected agents, claude, gemini, or codex)", harness)
+		return "", fmt.Errorf("unsupported target harness %q (expected agents, claude, codex, gemini, or agy)", harness)
 	}
 }
 

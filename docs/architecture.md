@@ -29,12 +29,12 @@ This document summarizes SkillGate's security model, package structure, and desi
 | `internal/artifact` | Channel/Kind detection, Channel 3 hidden-dir & lockfile scoping, canonical SHA-256 tree hash, symlink cycle/escape detection, `settings.json` `"hooks"` subtree hashing |
 | `internal/store` | SQLite WAL persistence (`trusted_hashes`, `blocked_hashes`, `quarantine_items`, `path_cache`, `config_snapshots`, `audit_events`) |
 | `internal/scanner` | Stage 1 deterministic IOC/risk scanner (LeaderboardCoup IOCs, binary magic headers, UTF-16/NUL bypass protection, UGC pipe-to-shell guard, 120 KB text cap) |
-| `internal/auditor` | Stage 2 isolated read-only LLM auditor (`claude -p` & `codex exec`), 128-bit CSPRNG delimiters, prioritized 120 KB packer + `--full-audit` chunker, bounded stdout/stderr & `WaitDelay` |
+| `internal/auditor` | Stage 2 isolated read-only LLM auditor (`claude -p`, `agy --print --mode plan --sandbox`, and `codex exec`), 128-bit CSPRNG delimiters, prioritized 120 KB packer + `--full-audit` chunker, bounded stdout/stderr & `WaitDelay` |
 | `internal/quarantine` | Atomic `mv`, top-down `chmod 000` lock/restore with symlink-root protection, unified diff for alert-only configs |
 | `internal/notify` | Injection-safe macOS notifications via constant `osascript` + `--` argv passing |
 | `internal/auth` | Objective-C/cgo bridge (`-fobjc-arc`) to Apple `LocalAuthentication.framework` |
 | `internal/ipc` | Local Unix domain socket (`~/.skillgate/skillgate.sock`, mode `0600`) for `suppress`, `wait_audit`, and `status` |
 | `internal/engine` | End-to-end Gatekeeper orchestrator, SHA-256 audit deduplication, max-2 LLM concurrency semaphore, TOCTOU post-move/post-release rehashing, baseline seeding |
 | `internal/watcher` | Apple `FSEventStream` daemon, O(1) noise filter (with LeaderboardCoup `node_modules/@tsconfig/strictest` exception), 500 ms debouncer, `launchd` LaunchAgent plist generator |
-| `internal/hooks` | `<10 ms` `PreToolUse`/`SessionStart` handler (shell parser with `cd`/subshell/wrapper tracking, symlink-aware default-deny `Read`, Decision 3A `Write`/`Edit` policy) + idempotent non-destructive JSON hook installer with `.skillgate.bak` |
+| `internal/hooks` | `<10 ms` `PreToolUse`/`SessionStart` handler (including Antigravity protojson contract, shell parser with `cd`/subshell/wrapper tracking, symlink-aware default-deny `Read`, Decision 3A `Write`/`Edit` policy) + idempotent non-destructive JSON hook installer with `.skillgate.bak` |
 | `internal/installer` | Safe staged `git clone` (`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`, `protocol.ext.allow=never`), `blocked_hashes` check, pre-trust + pre-suppress installation |

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,7 @@ import (
 )
 
 const (
-	appVersion = "0.1.0"
+	appVersion = "0.2.0"
 
 	exitOK      = 0
 	exitErr     = 1
@@ -50,6 +51,7 @@ const (
 type cliDeps struct {
 	homeDir            func() (string, error)
 	binPath            func() (string, error)
+	lookPath           func(string) (string, error)
 	newAuth            func() auth.Authenticator
 	newAuditor         func(cfg config.Config) *auditor.Auditor
 	newNotifier        func() notify.Notifier
@@ -67,6 +69,7 @@ func defaultDeps() cliDeps {
 	return cliDeps{
 		homeDir:            os.UserHomeDir,
 		binPath:            os.Executable,
+		lookPath:           exec.LookPath,
 		newAuth:            auth.NewSystemAuthenticator,
 		newAuditor:         buildAuditor,
 		newNotifier:        notify.NewMacNotifier,
@@ -90,7 +93,7 @@ func defaultDeps() cliDeps {
 
 func buildAuditor(cfg config.Config) *auditor.Auditor {
 	primary := makeRunner(cfg.AuditorBackend, cfg.AuditorModel)
-	fallback := makeRunner(cfg.AuditorFallback, cfg.AuditorModel)
+	fallback := makeRunner(cfg.AuditorFallback, "")
 	timeout := time.Duration(cfg.AuditorTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 45 * time.Second
@@ -104,6 +107,8 @@ func makeRunner(backend, model string) auditor.Runner {
 		return auditor.NewClaudeRunner("", model)
 	case "codex":
 		return auditor.NewCodexRunner("")
+	case "agy":
+		return auditor.NewAgyRunner("", model)
 	default:
 		return nil
 	}
@@ -143,7 +148,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps)
 		fmt.Fprintf(stdout, "skillgate %s\n", appVersion)
 		return exitOK
 	case "init":
-		return cmdInit(rest, stdout, stderr, deps)
+		return cmdInit(rest, stdin, stdout, stderr, deps)
 	case "install":
 		return cmdInstall(rest, stdin, stdout, stderr, deps)
 	case "status":
@@ -180,7 +185,8 @@ Usage:
   skillgate <command> [arguments]
 
 Commands:
-  init [--trust-current]                         Initialize ~/.skillgate, LaunchAgent, and hooks
+  init [--trust-current] [--auditor claude|codex|agy|none] [--fallback ...] [--model ...] [--harnesses all|csv] [--yes]
+                                                 Initialize ~/.skillgate, choose auditor/harnesses, LaunchAgent, and hooks
   install <url|owner/repo> [--skill <name>] [--target <list>] [--yes]
                                                  Stage, audit, and safely install a skill
   status                                         Show daemon health, roots, and DB counts
@@ -262,18 +268,101 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	return append(flags, positional...)
 }
 
-func cmdInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	trustCurrent := fs.Bool("trust-current", false, "record hashes of existing skills/plugins as baseline")
-	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+	auditorFlag := fs.String("auditor", "", "primary Stage 2 LLM auditor backend (claude, codex, agy, none)")
+	fallbackFlag := fs.String("fallback", "", "fallback Stage 2 LLM auditor backend (claude, codex, agy, none)")
+	modelFlag := fs.String("model", "", "model override for primary auditor (empty uses CLI default)")
+	harnessesFlag := fs.String("harnesses", "", "harnesses to install hooks for: all or comma-separated (claude,codex,cursor,gemini,agy)")
+	yesFlag := fs.Bool("yes", false, "skip interactive setup wizard and use flags/defaults")
+	nonInteractiveFlag := fs.Bool("non-interactive", false, "skip interactive setup wizard and use flags/defaults")
+
+	reordered := reorderFlags(args, map[string]bool{
+		"auditor":   true,
+		"fallback":  true,
+		"model":     true,
+		"harnesses": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
 		return exitUsage
 	}
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
 
 	homeDir, cfgPath, cfg, err := loadConfigAndPaths(deps)
 	if err != nil {
 		fmt.Fprintf(stderr, "skillgate init: %v\n", err)
 		return exitErr
+	}
+
+	_, cfgStatErr := os.Stat(cfgPath)
+	cfgExists := cfgStatErr == nil
+	configDirty := !cfgExists
+
+	installedCLIs := detectInstalledAuditors(deps.lookPath)
+	interactive := !*yesFlag && !*nonInteractiveFlag && !setFlags["auditor"] && deps.isInteractive != nil && deps.isInteractive(stdin)
+
+	if interactive {
+		if err := runInteractiveInitSetup(stdin, stdout, homeDir, &cfg, setFlags, installedCLIs); err != nil {
+			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+			return exitErr
+		}
+		configDirty = true
+	} else if !cfgExists && !setFlags["auditor"] && deps.lookPath != nil {
+		if autoPrimary, autoFallback, ok := pickAutoAuditors(installedCLIs); ok {
+			prevBackend := cfg.AuditorBackend
+			cfg.AuditorBackend = autoPrimary
+			if !setFlags["fallback"] {
+				cfg.AuditorFallback = autoFallback
+			}
+			if !setFlags["model"] {
+				adjustAuditorModelOnSwitch(&cfg, prevBackend)
+			}
+		}
+	}
+
+	if setFlags["auditor"] {
+		chosen, err := normalizeAuditorBackend(*auditorFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+			return exitUsage
+		}
+		prevBackend := cfg.AuditorBackend
+		cfg.AuditorBackend = chosen
+		if !setFlags["model"] {
+			adjustAuditorModelOnSwitch(&cfg, prevBackend)
+		}
+		configDirty = true
+	}
+
+	if setFlags["fallback"] {
+		chosen, err := normalizeAuditorBackend(*fallbackFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+			return exitUsage
+		}
+		cfg.AuditorFallback = chosen
+		configDirty = true
+	}
+
+	if setFlags["model"] {
+		cfg.AuditorModel = strings.TrimSpace(*modelFlag)
+		configDirty = true
+	}
+
+	if setFlags["harnesses"] {
+		selectedHooks, err := parseHarnessSelection(*harnessesFlag, homeDir, cfg.HarnessHookPaths)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+			return exitUsage
+		}
+		cfg.HarnessHookPaths = selectedHooks
+		configDirty = true
 	}
 
 	for _, dir := range []string{
@@ -288,7 +377,7 @@ func cmdInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		}
 	}
 
-	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+	if configDirty {
 		if err := config.Save(cfgPath, cfg); err != nil {
 			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
 			return exitErr
@@ -331,7 +420,12 @@ func cmdInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		return exitErr
 	}
 
+	modelLabel := cfg.AuditorModel
+	if modelLabel == "" {
+		modelLabel = "default"
+	}
 	fmt.Fprintf(stdout, "Initialized SkillGate in %s\n", cfg.StateDir)
+	fmt.Fprintf(stdout, "Auditor: %s (model=%s, fallback=%s)\n", cfg.AuditorBackend, modelLabel, cfg.AuditorFallback)
 	fmt.Fprintf(stdout, "LaunchAgent installed: %s\n", plistPath)
 	if len(modified) > 0 {
 		fmt.Fprintf(stdout, "Hooks updated: %s\n", strings.Join(modified, ", "))
@@ -339,18 +433,232 @@ func cmdInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	return exitOK
 }
 
+var auditorOrder = []string{"claude", "codex", "agy"}
+
+func detectInstalledAuditors(lookPath func(string) (string, error)) map[string]bool {
+	found := make(map[string]bool, len(auditorOrder))
+	if lookPath == nil {
+		return found
+	}
+	for _, bin := range auditorOrder {
+		if _, err := lookPath(bin); err == nil {
+			found[bin] = true
+		}
+	}
+	return found
+}
+
+func pickAutoAuditors(installed map[string]bool) (primary, fallback string, ok bool) {
+	// Prefer claude -> agy -> codex when auto-selecting from detected CLIs.
+	prefOrder := []string{"claude", "agy", "codex"}
+	var avail []string
+	for _, name := range prefOrder {
+		if installed[name] {
+			avail = append(avail, name)
+		}
+	}
+	if len(avail) == 0 {
+		return "", "", false
+	}
+	primary = avail[0]
+	fallback = "none"
+	if len(avail) > 1 {
+		fallback = avail[1]
+	}
+	return primary, fallback, true
+}
+
+func normalizeAuditorBackend(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "1", "claude":
+		return "claude", nil
+	case "2", "codex":
+		return "codex", nil
+	case "3", "agy", "antigravity":
+		return "agy", nil
+	case "4", "none", "":
+		return "none", nil
+	default:
+		return "", fmt.Errorf("invalid auditor backend %q (expected claude, codex, agy, or none)", raw)
+	}
+}
+
+func adjustAuditorModelOnSwitch(cfg *config.Config, prevBackend string) {
+	cur := strings.ToLower(strings.TrimSpace(cfg.AuditorBackend))
+	prev := strings.ToLower(strings.TrimSpace(prevBackend))
+	if cur == prev {
+		return
+	}
+	if cur == "claude" {
+		if strings.TrimSpace(cfg.AuditorModel) == "" {
+			cfg.AuditorModel = "sonnet"
+		}
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.AuditorModel), "sonnet") || prev == "claude" {
+		cfg.AuditorModel = ""
+	}
+}
+
+func parseHarnessSelection(raw, homeDir string, existing map[string]string) (map[string]string, error) {
+	defaults := config.DefaultConfig(homeDir).HarnessHookPaths
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		merged := make(map[string]string, len(defaults)+len(existing))
+		for k, v := range defaults {
+			merged[k] = v
+		}
+		for k, v := range existing {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+		return merged, nil
+	}
+
+	selected := make(map[string]string)
+	for _, part := range strings.Split(trimmed, ",") {
+		name := strings.ToLower(strings.TrimSpace(part))
+		if name == "" {
+			continue
+		}
+		if name == "antigravity" {
+			name = "agy"
+		}
+		if p, ok := existing[name]; ok && strings.TrimSpace(p) != "" {
+			selected[name] = p
+			continue
+		}
+		if p, ok := defaults[name]; ok {
+			selected[name] = p
+			continue
+		}
+		return nil, fmt.Errorf("unsupported harness %q (expected all or comma-separated claude,codex,cursor,gemini,agy)", part)
+	}
+	if len(selected) == 0 {
+		return nil, errors.New("at least one harness must be selected (or pass 'all')")
+	}
+	return selected, nil
+}
+
+func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, cfg *config.Config, setFlags map[string]bool, installed map[string]bool) error {
+	reader := bufio.NewReader(stdin)
+
+	defaultPrimary := cfg.AuditorBackend
+	if autoP, _, ok := pickAutoAuditors(installed); ok && !installed[defaultPrimary] {
+		defaultPrimary = autoP
+	}
+	if _, err := normalizeAuditorBackend(defaultPrimary); err != nil {
+		defaultPrimary = "none"
+	}
+
+	fmt.Fprintln(stdout, "Select Stage 2 LLM auditor:")
+	for i, name := range auditorOrder {
+		status := "not found"
+		if installed[name] {
+			status = "installed"
+		}
+		fmt.Fprintf(stdout, "  %d) %-6s [%s]\n", i+1, name, status)
+	}
+	fmt.Fprintln(stdout, "  4) none   (static scan only; new skills held for manual review)")
+
+	prevBackend := cfg.AuditorBackend
+	ans, err := promptLine(reader, stdout, fmt.Sprintf("Primary auditor [%s]: ", defaultPrimary))
+	if err != nil {
+		return err
+	}
+	if ans == "" {
+		cfg.AuditorBackend = defaultPrimary
+	} else {
+		chosen, err := normalizeAuditorBackend(ans)
+		if err != nil {
+			return err
+		}
+		cfg.AuditorBackend = chosen
+	}
+	if !setFlags["model"] {
+		adjustAuditorModelOnSwitch(cfg, prevBackend)
+	}
+
+	if !setFlags["fallback"] {
+		defaultFallback := cfg.AuditorFallback
+		if defaultFallback == cfg.AuditorBackend || (defaultFallback != "none" && !installed[defaultFallback]) {
+			defaultFallback = "none"
+			for _, cand := range []string{"claude", "agy", "codex"} {
+				if cand != cfg.AuditorBackend && installed[cand] {
+					defaultFallback = cand
+					break
+				}
+			}
+		}
+		ans, err := promptLine(reader, stdout, fmt.Sprintf("Fallback auditor (claude/codex/agy/none) [%s]: ", defaultFallback))
+		if err != nil {
+			return err
+		}
+		if ans == "" {
+			cfg.AuditorFallback = defaultFallback
+		} else {
+			chosen, err := normalizeAuditorBackend(ans)
+			if err != nil {
+				return err
+			}
+			cfg.AuditorFallback = chosen
+		}
+	}
+
+	if !setFlags["model"] && (cfg.AuditorBackend == "claude" || cfg.AuditorBackend == "agy") {
+		defaultModel := cfg.AuditorModel
+		label := defaultModel
+		if label == "" {
+			label = "default"
+		}
+		ans, err := promptLine(reader, stdout, fmt.Sprintf("Model override for %s ('-' for CLI default) [%s]: ", cfg.AuditorBackend, label))
+		if err != nil {
+			return err
+		}
+		if ans == "-" {
+			cfg.AuditorModel = ""
+		} else if ans != "" {
+			cfg.AuditorModel = ans
+		}
+	}
+
+	if !setFlags["harnesses"] {
+		ans, err := promptLine(reader, stdout, "Harnesses to install hooks for (all or csv: claude,codex,cursor,gemini,agy) [all]: ")
+		if err != nil {
+			return err
+		}
+		selected, err := parseHarnessSelection(ans, homeDir, cfg.HarnessHookPaths)
+		if err != nil {
+			return err
+		}
+		cfg.HarnessHookPaths = selected
+	}
+	return nil
+}
+
+func promptLine(reader *bufio.Reader, stdout io.Writer, prompt string) (string, error) {
+	fmt.Fprint(stdout, prompt)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read input: %w", err)
+	}
+	return strings.TrimSpace(line), nil
+}
+
 func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	skillName := fs.String("skill", "", "skill name within repository")
-	target := fs.String("target", "agents", "comma-separated target harnesses (agents,claude,codex,gemini)")
+	target := fs.String("target", "agents", "comma-separated target harnesses (agents,claude,codex,gemini,agy)")
 	yes := fs.Bool("yes", false, "skip interactive y/N prompt before Touch ID on REVIEW")
 	reordered := reorderFlags(args, map[string]bool{"skill": true, "target": true})
 	if err := fs.Parse(reordered); err != nil {
 		return exitUsage
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "Usage: skillgate install <git-url|owner/repo> [--skill <name>] [--target claude,codex,agents,gemini] [--yes]")
+		fmt.Fprintln(stderr, "Usage: skillgate install <git-url|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini,agy] [--yes]")
 		return exitUsage
 	}
 
@@ -1065,22 +1373,43 @@ func syncHookConfigState(cfg config.Config, modified []string, deps cliDeps) {
 	}
 }
 
+func writeHookJSON(w io.Writer, v any) {
+	if encoded, err := json.Marshal(v); err == nil {
+		fmt.Fprintf(w, "%s\n", encoded)
+	}
+}
+
 func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	if len(args) != 1 {
 		fmt.Fprintln(stderr, "Usage: skillgate hook <harness>")
 		return exitUsage
 	}
 	harness := args[0]
+	isAgy := strings.EqualFold(harness, "agy")
 
 	_, _, cfg, err := loadConfigAndPaths(deps)
 	if err != nil {
 		fmt.Fprintf(stderr, "skillgate hook: %v\n", err)
+		if isAgy {
+			writeHookJSON(stdout, map[string]string{
+				"decision": "deny",
+				"reason":   fmt.Sprintf("skillgate hook config error (fail-closed): %v", err),
+			})
+			return exitOK
+		}
 		return exitUsage
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
 	if err != nil {
 		fmt.Fprintf(stderr, "skillgate hook: read stdin: %v\n", err)
+		if isAgy {
+			writeHookJSON(stdout, map[string]string{
+				"decision": "deny",
+				"reason":   fmt.Sprintf("skillgate hook stdin error (fail-closed): %v", err),
+			})
+			return exitOK
+		}
 		return exitUsage
 	}
 
@@ -1095,20 +1424,56 @@ func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliD
 
 	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
 	dec, evalErr := hooks.HandleEvent(harness, raw, cfg, st, sockPath)
+
+	if isAgy {
+		if !dec.Allow {
+			reason := dec.Reason
+			if reason == "" && evalErr != nil {
+				reason = evalErr.Error()
+			}
+			writeHookJSON(stdout, map[string]string{
+				"decision": "deny",
+				"reason":   reason,
+			})
+			fmt.Fprintf(stderr, "%s\n", reason)
+			return exitOK
+		}
+		if evalErr != nil {
+			reason := fmt.Sprintf("skillgate hook error (fail-closed): %v", evalErr)
+			writeHookJSON(stdout, map[string]string{
+				"decision": "deny",
+				"reason":   reason,
+			})
+			fmt.Fprintf(stderr, "skillgate hook: %v\n", evalErr)
+			return exitOK
+		}
+		if dec.Warning != "" {
+			writeHookJSON(stdout, map[string]any{
+				"injectSteps": []map[string]any{
+					{
+						"systemMessage": map[string]string{
+							"systemMessage": dec.Warning,
+						},
+					},
+				},
+			})
+			return exitOK
+		}
+		fmt.Fprintln(stdout, "{}")
+		return exitOK
+	}
+
 	if !dec.Allow {
 		reason := dec.Reason
 		if reason == "" && evalErr != nil {
 			reason = evalErr.Error()
 		}
 		if strings.EqualFold(harness, "cursor") {
-			payload := map[string]string{
+			writeHookJSON(stdout, map[string]string{
 				"permission":   "deny",
 				"userMessage":  reason,
 				"agentMessage": reason,
-			}
-			if encoded, mErr := json.Marshal(payload); mErr == nil {
-				fmt.Fprintf(stdout, "%s\n", encoded)
-			}
+			})
 		}
 		fmt.Fprintf(stderr, "%s\n", reason)
 		return exitUsage

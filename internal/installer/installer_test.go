@@ -530,3 +530,23 @@ func TestInstallBlockedHashAbortsBeforeTrustAndWrite(t *testing.T) {
 		t.Fatalf("expected installed skill with user override: %v", statErr)
 	}
 }
+
+func TestInstallTargetAgyAndDeduplication(t *testing.T) {
+	env := newEnv(t, `{"verdict":"SAFE","summary":"clean agy skill","capabilities":[],"concerns":[]}`)
+	repo := createBareRepo(t, "agy-skill", map[string]string{
+		"SKILL.md": "---\nname: agy-skill\n---\n# Clean skill for agy\n",
+	})
+
+	au := &mockAuth{}
+	// Passing both agy and gemini maps to ~/.gemini/config/skills and must deduplicate without failing.
+	if err := Install(context.Background(), InstallOptions{
+		Source:  repo,
+		Targets: []string{"agy", "gemini"},
+	}, env.cfg, env.eng, au); err != nil {
+		t.Fatalf("Install to agy,gemini failed: %v", err)
+	}
+	dest := filepath.Join(env.home, ".gemini", "config", "skills", "agy-skill", "SKILL.md")
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("expected installed agy skill at %s: %v", dest, err)
+	}
+}

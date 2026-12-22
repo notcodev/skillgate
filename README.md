@@ -85,9 +85,11 @@ SkillGate compiles into a **single native Go binary** (~10–15 MB, zero `node_m
 ### Defense-in-Depth Against Prompt Injection
 
 - **Deterministic Verdict Floor:** Stage 1 runs in `<50 ms` with zero tokens. Any executable script, native binary, lifecycle hook, `node_modules` folder, sensitive path/Keychain reference, unpinned `@latest`, escaping symlink, or `> 120 KB` text overflow enforces a minimum verdict floor of **`REVIEW`** (and critical IOCs enforce **`BLOCKED`**). Even if a crafted `SKILL.md` tricks the LLM into returning `SAFE`, `final = max(stage1_floor, stage2_verdict)` mathematically prevents auto-release.
-- **Isolated Read-Only LLM Auditor:** Runs your already-authenticated local CLI with zero tools, zero skills, zero MCP servers, zero user hooks/settings, an empty temp working directory, stripped environment, 128-bit CSPRNG boundary tags (`<<<UNTRUSTED_SKILLGATE_<hex>>>>`), strict JSON Schema validation, and a 45-second timeout:
-  - Primary: `claude -p --tools "" --disable-slash-commands --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json --json-schema ...`
-  - Fallback: `codex exec -s read-only --ephemeral --skip-git-repo-check --output-schema ... --json`
+- **Isolated Read-Only LLM Auditor:** Runs your already-authenticated local CLI with read-only isolation, disabled slash commands/skills, an empty temp working directory, stripped environment, 128-bit CSPRNG boundary tags (`<<<UNTRUSTED_SKILLGATE_<hex>>>>`), strict JSON Schema validation, and a 45-second timeout:
+  - **Claude Code (`claude`):** `claude -p --tools "" --disable-slash-commands --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json --json-schema ...`
+  - **Antigravity CLI (`agy`):** `agy --print --disable-slash-commands --mode plan --sandbox --no-server --output-format json --json-schema ...`
+  - **Codex CLI (`codex`):** `codex exec -s read-only --ephemeral --skip-git-repo-check --output-schema ... --json`
+  - **None (`none`):** Stage 1 static scan only; new unseen artifacts are held for manual review (fail-closed).
   - **Fail-closed:** timeouts, CLI errors, or malformed JSON always yield `REVIEW` — never `CLEAN`.
 - **Hardware-Backed Human Presence (Touch ID):** Privileged state changes (`approve`, `hooks uninstall`, `daemon stop`, `dev-allow`, and installing `REVIEW` skills) require macOS **Touch ID / device owner authentication** via Apple's `LocalAuthentication.framework` (`LAPolicyDeviceOwnerAuthentication`), with zero environment-variable bypasses in production builds.
 - **PreToolUse Self-Protection:** Harness hooks block agent shell commands attempting to invoke `skillgate approve/reject/stop/uninstall/dev-allow`, tamper with `~/.skillgate/*`, or `chmod`/`mv`/`rm` protected skill directories (including `cd` chaining, `env -S`, subshells, redirections, and symlink escapes).
@@ -98,7 +100,7 @@ SkillGate compiles into a **single native Go binary** (~10–15 MB, zero `node_m
 
 - **macOS** (`darwin/arm64` or `darwin/x64`)
 - **Go 1.24+** with Xcode Command Line Tools (`xcode-select --install`, required for `CoreServices.framework`, `LocalAuthentication.framework`, and SQLite cgo)
-- At least one local agent CLI authenticated for Stage 2 LLM auditing: **[Claude Code](https://code.claude.com/)** (`claude`) and/or **[Codex CLI](https://github.com/openai/codex)** (`codex`) *(Stage 1 static-only auditing also works standalone via `skillgate audit --static-only`)*
+- At least one local agent CLI authenticated for Stage 2 LLM auditing: **[Claude Code](https://code.claude.com/)** (`claude`), **Antigravity CLI** (`agy`), and/or **[Codex CLI](https://github.com/openai/codex)** (`codex`) *(Stage 1 static-only auditing also works standalone via `--auditor none` or `skillgate audit --static-only`)*
 
 ---
 
@@ -117,15 +119,18 @@ Make sure `~/.local/bin` is on your `PATH`.
 ### Quickstart
 
 ```bash
-# 1. Install non-destructive harness hooks, trust your current already-vetted skills
-#    as baseline, and start the macOS LaunchAgent daemon:
+# 1. Interactive setup wizard: choose your Stage 2 auditor (claude / codex / agy / none),
+#    fallback auditor, and harnesses, trust current vetted skills as baseline, and install LaunchAgent:
 skillgate init --trust-current
+
+#    Or configure non-interactively via flags (e.g., Antigravity CLI primary + Claude fallback):
+skillgate init --trust-current --auditor agy --fallback claude --harnesses all
 
 # 2. Check daemon, watched roots, trusted hashes, and pending quarantine items:
 skillgate status
 
 # 3. Safely install a new skill from GitHub (stages in ~/.skillgate/staging, audits before placing):
-skillgate install owner/repo --skill my-skill --target agents,claude
+skillgate install owner/repo --skill my-skill --target agents,claude,agy
 ```
 
 ---
@@ -134,8 +139,8 @@ skillgate install owner/repo --skill my-skill --target agents,claude
 
 | Command | Description | Touch ID |
 |---|---|:---:|
-| `skillgate init [--trust-current]` | Initialize `~/.skillgate/`, merge harness hooks (creating `.skillgate.bak`), optionally seed baseline trust hashes, and install the `launchd` daemon | — |
-| `skillgate install <git-url\|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini]` | Safely clone with hooks/fsmonitor/submodules disabled into staging, run 2-stage audit, and install if `CLEAN` (or approved `REVIEW`) | On `REVIEW` |
+| `skillgate init [--trust-current] [--auditor claude\|codex\|agy\|none] [--fallback ...] [--model ...] [--harnesses all\|csv] [--yes]` | Initialize `~/.skillgate/`, interactively (or via flags) select Stage 2 auditor/fallback and target harnesses, merge hooks (creating `.skillgate.bak`), optionally seed baseline trust hashes, and install the `launchd` daemon | — |
+| `skillgate install <git-url\|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini,agy]` | Safely clone with hooks/fsmonitor/submodules disabled into staging, run 2-stage audit, and install if `CLEAN` (or approved `REVIEW`) | On `REVIEW` |
 | `skillgate status` | Show daemon status, watched roots, trusted/blocked counts, and pending quarantine items | — |
 | `skillgate list [--all]` | List currently quarantined items (or full history with `--all`) | — |
 | `skillgate inspect <id> [--full-audit]` | Show static findings, LLM summary, capabilities, extracted URLs, and config diff (`--full-audit` runs chunked Stage 2 on `> 120 KB` artifacts) | — |
@@ -143,9 +148,9 @@ skillgate install owner/repo --skill my-skill --target agents,claude
 | `skillgate reject <id> [--delete]` | Permanently block the artifact's SHA-256 (removing any prior user trust) and optionally delete quarantined payload | — |
 | `skillgate dev-allow <project> [--remove]` | Exempt a local project where you author skills from `chmod 000` locking (auditing still runs) | **Required** |
 | `skillgate audit <path> [--static-only] [--full-audit]` | Standalone one-shot audit (`0` = `CLEAN`, `10` = `REVIEW`, `20` = `BLOCKED`) | — |
-| `skillgate hooks install\|uninstall\|status` | Non-destructively install, remove, or inspect SkillGate hooks in Claude Code, Codex, Cursor, and Gemini | On `uninstall` |
+| `skillgate hooks install\|uninstall\|status` | Non-destructively install, remove, or inspect SkillGate hooks in Claude Code, Codex, Cursor, Gemini, and Antigravity (`agy`) | On `uninstall` |
 | `skillgate daemon run\|start\|stop\|restart\|logs` | Manage the `dev.notcodev.skillgate` macOS LaunchAgent | On `stop` |
-| `skillgate hook <claude\|codex\|cursor\|gemini>` | Fast-path stdin hook handler invoked by harnesses | — |
+| `skillgate hook <claude\|codex\|cursor\|gemini\|agy>` | Fast-path stdin hook handler invoked by harnesses | — |
 
 ---
 
@@ -180,14 +185,14 @@ allowlisted_symlink_roots = [
   "/Users/you/.agents/skills",
 ]
 
-auditor_backend = "claude"     # "claude" or "codex"
-auditor_model = "sonnet"
-auditor_fallback = "codex"
+auditor_backend = "claude"     # "claude", "codex", "agy", or "none"
+auditor_model = "sonnet"       # optional model override (empty = CLI default)
+auditor_fallback = "codex"     # "claude", "codex", "agy", or "none"
 auditor_timeout_sec = 45
 notify_auto_release = false
 ```
 
-Shared harness configs (`hooks.json`, `hooks.toml`, and the `"hooks"` subtree of `~/.claude/settings.json` and `~/.gemini/settings.json`) and lockfiles are monitored in **alert/diff mode** — never `chmod 000`-locked so your harness and SkillGate's own hooks are never bricked.
+Shared harness configs (`~/.gemini/config/hooks.json`, `hooks.json`, `hooks.toml`, and the `"hooks"` subtree of `~/.claude/settings.json` and `~/.gemini/settings.json`) and lockfiles are monitored in **alert/diff mode** — never `chmod 000`-locked so your harness and SkillGate's own hooks are never bricked.
 
 ---
 

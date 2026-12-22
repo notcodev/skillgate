@@ -14,7 +14,10 @@ import (
 	"github.com/notcodev/skillgate/internal/config"
 )
 
-const backupSuffix = ".skillgate.bak"
+const (
+	backupSuffix = ".skillgate.bak"
+	agyHookName  = "skillgate"
+)
 
 // HarnessHookStatus reports whether skillgate hooks are installed for a harness config file.
 type HarnessHookStatus struct {
@@ -26,10 +29,18 @@ type HarnessHookStatus struct {
 }
 
 type hookEventSpec struct {
-	eventKey string
-	matcher  string
-	timeout  int
-	flat     bool // Cursor uses flat {command} entries instead of nested {hooks: [{type, command}]}
+	eventKey    string
+	matcher     string
+	timeout     int
+	flat        bool // Cursor and Antigravity SessionStart use flat handler objects instead of nested {hooks: [...]}
+	includeType bool // Include "type": "command" on flat entries (Antigravity SessionStart)
+}
+
+func hooksContainerKey(harness string) string {
+	if harness == "agy" {
+		return agyHookName
+	}
+	return "hooks"
 }
 
 type parsedConfig struct {
@@ -157,6 +168,11 @@ func StatusAll(cfg config.Config) ([]HarnessHookStatus, error) {
 
 func harnessSpecs(harness string) ([]hookEventSpec, error) {
 	switch harness {
+	case "agy":
+		return []hookEventSpec{
+			{eventKey: "PreToolUse", matcher: "run_command|read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content", timeout: 15},
+			{eventKey: "SessionStart", timeout: 5, flat: true, includeType: true},
+		}, nil
 	case "claude":
 		return []hookEventSpec{
 			{eventKey: "PreToolUse", matcher: "Bash|Read|Edit|Write|MultiEdit", timeout: 15},
@@ -242,15 +258,16 @@ func loadAndValidateConfig(harness, path string) (parsedConfig, error) {
 	}
 	pc.root = root
 
-	if rawHooks, ok := root["hooks"]; ok && rawHooks != nil {
+	containerKey := hooksContainerKey(harness)
+	if rawHooks, ok := root[containerKey]; ok && rawHooks != nil {
 		hooksObj, ok := rawHooks.(map[string]any)
 		if !ok {
-			return parsedConfig{}, fmt.Errorf("invalid hooks field in %s config %s: expected JSON object", harness, path)
+			return parsedConfig{}, fmt.Errorf("invalid %s field in %s config %s: expected JSON object", containerKey, harness, path)
 		}
 		for _, spec := range specs {
 			if rawArr, exists := hooksObj[spec.eventKey]; exists && rawArr != nil {
 				if _, ok := rawArr.([]any); !ok {
-					return parsedConfig{}, fmt.Errorf("invalid hooks.%s in %s config %s: expected JSON array", spec.eventKey, harness, path)
+					return parsedConfig{}, fmt.Errorf("invalid %s.%s in %s config %s: expected JSON array", containerKey, spec.eventKey, harness, path)
 				}
 			}
 		}
@@ -295,16 +312,23 @@ func mergeHarnessHooks(harness string, root map[string]any, binPath string) (boo
 		}
 	}
 
+	containerKey := hooksContainerKey(harness)
 	hooksObj := make(map[string]any)
-	if rawHooks, ok := root["hooks"]; ok && rawHooks != nil {
+	if rawHooks, ok := root[containerKey]; ok && rawHooks != nil {
 		var okType bool
 		hooksObj, okType = rawHooks.(map[string]any)
 		if !okType {
-			return false, errors.New("hooks field is not an object")
+			return false, fmt.Errorf("%s field is not an object", containerKey)
 		}
 	} else {
-		root["hooks"] = hooksObj
+		root[containerKey] = hooksObj
 		changed = true
+	}
+	if harness == "agy" {
+		if en, ok := hooksObj["enabled"].(bool); ok && !en {
+			hooksObj["enabled"] = true
+			changed = true
+		}
 	}
 
 	cmd := hookCommand(binPath, harness)
@@ -330,9 +354,16 @@ func mergeHarnessHooks(harness string, root map[string]any, binPath string) (boo
 
 func buildHookEntry(spec hookEventSpec, cmd string) map[string]any {
 	if spec.flat {
-		return map[string]any{
+		entry := map[string]any{
 			"command": cmd,
 		}
+		if spec.includeType {
+			entry["type"] = "command"
+		}
+		if spec.timeout > 0 {
+			entry["timeout"] = json.Number(fmt.Sprintf("%d", spec.timeout))
+		}
+		return entry
 	}
 	inner := map[string]any{
 		"type":    "command",
@@ -388,13 +419,14 @@ func removeHarnessHooks(harness string, root map[string]any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	rawHooks, ok := root["hooks"]
+	containerKey := hooksContainerKey(harness)
+	rawHooks, ok := root[containerKey]
 	if !ok || rawHooks == nil {
 		return false, nil
 	}
 	hooksObj, ok := rawHooks.(map[string]any)
 	if !ok {
-		return false, errors.New("hooks field is not an object")
+		return false, fmt.Errorf("%s field is not an object", containerKey)
 	}
 
 	changed := false
@@ -405,7 +437,7 @@ func removeHarnessHooks(harness string, root map[string]any) (bool, error) {
 		}
 		arr, ok := rawArr.([]any)
 		if !ok {
-			return false, fmt.Errorf("hooks.%s is not an array", spec.eventKey)
+			return false, fmt.Errorf("%s.%s is not an array", containerKey, spec.eventKey)
 		}
 
 		out := make([]any, 0, len(arr))
@@ -429,6 +461,18 @@ func removeHarnessHooks(harness string, root map[string]any) (bool, error) {
 			}
 		}
 	}
+	if harness == "agy" && changed {
+		// Remove empty "skillgate" block (or one containing only an "enabled" flag).
+		remainingEvents := 0
+		for k := range hooksObj {
+			if k != "enabled" {
+				remainingEvents++
+			}
+		}
+		if remainingEvents == 0 {
+			delete(root, containerKey)
+		}
+	}
 	return changed, nil
 }
 
@@ -437,7 +481,7 @@ func hasAnySkillgate(harness string, root map[string]any) bool {
 	if err != nil {
 		return false
 	}
-	rawHooks, ok := root["hooks"]
+	rawHooks, ok := root[hooksContainerKey(harness)]
 	if !ok || rawHooks == nil {
 		return false
 	}
@@ -468,13 +512,18 @@ func isHarnessInstalled(harness string, root map[string]any) bool {
 	if err != nil {
 		return false
 	}
-	rawHooks, ok := root["hooks"]
+	rawHooks, ok := root[hooksContainerKey(harness)]
 	if !ok || rawHooks == nil {
 		return false
 	}
 	hooksObj, ok := rawHooks.(map[string]any)
 	if !ok {
 		return false
+	}
+	if harness == "agy" {
+		if en, ok := hooksObj["enabled"].(bool); ok && !en {
+			return false
+		}
 	}
 	for _, spec := range specs {
 		rawArr, exists := hooksObj[spec.eventKey]

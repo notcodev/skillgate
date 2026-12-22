@@ -33,13 +33,22 @@ type Decision struct {
 // ipcCaller is overridden only in unit tests to verify wait_audit behavior deterministically.
 var ipcCaller = ipc.Call
 
+type agyToolCall struct {
+	ID   string         `json:"id"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
 type hookPayload struct {
-	HookEventName string         `json:"hook_event_name"`
-	Event         string         `json:"event"`
-	ToolName      string         `json:"tool_name"`
-	ToolInput     map[string]any `json:"tool_input"`
-	Command       string         `json:"command"`
-	CWD           string         `json:"cwd"`
+	HookEventName      string         `json:"hook_event_name"`
+	CamelHookEventName string         `json:"hookEventName"`
+	Event              string         `json:"event"`
+	ToolName           string         `json:"tool_name"`
+	ToolInput          map[string]any `json:"tool_input"`
+	ToolCall           *agyToolCall   `json:"toolCall"`
+	Command            string         `json:"command"`
+	CWD                string         `json:"cwd"`
+	WorkspacePaths     []string       `json:"workspacePaths"`
 }
 
 var envAssignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
@@ -64,11 +73,27 @@ func HandleEvent(harness string, rawStdin []byte, cfg config.Config, st *store.S
 
 	eventName := payload.HookEventName
 	if eventName == "" {
+		eventName = payload.CamelHookEventName
+	}
+	if eventName == "" {
 		eventName = payload.Event
+	}
+	toolName := payload.ToolName
+	toolInput := payload.ToolInput
+	if payload.ToolCall != nil {
+		if toolName == "" {
+			toolName = payload.ToolCall.Name
+		}
+		if toolInput == nil {
+			toolInput = payload.ToolCall.Args
+		}
 	}
 	cwd := payload.CWD
 	if cwd == "" {
-		cwd = stringField(payload.ToolInput, "cwd")
+		cwd = stringField(toolInput, "cwd")
+	}
+	if cwd == "" && len(payload.WorkspacePaths) > 0 {
+		cwd = payload.WorkspacePaths[0]
 	}
 
 	switch strings.ToLower(eventName) {
@@ -77,7 +102,7 @@ func HandleEvent(harness string, rawStdin []byte, cfg config.Config, st *store.S
 	case "beforeshellexecution":
 		cmd := payload.Command
 		if cmd == "" {
-			cmd = stringField(payload.ToolInput, "command")
+			cmd = firstStringField(toolInput, "command", "CommandLine")
 		}
 		if cmd == "" {
 			return Decision{Allow: true}, nil
@@ -86,13 +111,13 @@ func HandleEvent(harness string, rawStdin []byte, cfg config.Config, st *store.S
 	}
 
 	// Cursor shell payloads may omit hook_event_name and provide top-level "command".
-	if payload.ToolName == "" && payload.Command != "" {
+	if toolName == "" && payload.Command != "" {
 		return checkShellCommand(payload.Command, cwd, cfg, st), nil
 	}
 
-	switch strings.ToLower(payload.ToolName) {
+	switch strings.ToLower(toolName) {
 	case "bash", "shell", "run_command", "run_shell_command":
-		cmd := stringField(payload.ToolInput, "command")
+		cmd := firstStringField(toolInput, "command", "CommandLine", "cmd")
 		if cmd == "" {
 			cmd = payload.Command
 		}
@@ -101,15 +126,15 @@ func HandleEvent(harness string, rawStdin []byte, cfg config.Config, st *store.S
 		}
 		return checkShellCommand(cmd, cwd, cfg, st), nil
 
-	case "read", "read_file", "readfile":
-		target := firstStringField(payload.ToolInput, "file_path", "path", "Path", "target_file")
+	case "read", "read_file", "readfile", "view_file":
+		target := firstStringField(toolInput, "file_path", "path", "Path", "AbsolutePath", "target_file", "TargetFile")
 		if target == "" {
 			return Decision{Allow: true}, nil
 		}
 		return handleRead(target, cwd, cfg, st, sockPath), nil
 
-	case "write", "edit", "multiedit", "write_file", "edit_file", "apply_patch":
-		targets := extractWriteTargets(payload.ToolName, payload.ToolInput)
+	case "write", "edit", "multiedit", "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch":
+		targets := extractWriteTargets(toolName, toolInput)
 		if len(targets) == 0 {
 			return Decision{Allow: true}, nil
 		}
@@ -323,7 +348,7 @@ func handleWrite(targets []string, cwd string, cfg config.Config, st *store.Stor
 
 func extractWriteTargets(toolName string, input map[string]any) []string {
 	var targets []string
-	if p := firstStringField(input, "file_path", "path", "Path", "target_file", "destination", "new_path"); p != "" {
+	if p := firstStringField(input, "file_path", "path", "Path", "AbsolutePath", "target_file", "TargetFile", "destination", "new_path"); p != "" {
 		targets = append(targets, p)
 	}
 	if strings.EqualFold(toolName, "apply_patch") {

@@ -699,3 +699,109 @@ func TestDefaultExecCmdSetsWaitDelayAndCapsBuffers(t *testing.T) {
 		t.Fatalf("stdout len = %d, want capped at %d", len(stdout), maxOutputCaptureLen)
 	}
 }
+
+func TestNewAgyRunnerFlagsIsolationAndCleanup(t *testing.T) {
+	t.Setenv("SKILLGATE_TEST_LEAK_SECRET", "must-not-leak")
+	t.Setenv("GEMINI_API_KEY", "test-gemini-key")
+
+	t.Run("default model omits --model flag", func(t *testing.T) {
+		r := NewAgyRunner("/usr/local/bin/agy", "").(*agyRunner)
+		var (
+			gotArgs   []string
+			gotDir    string
+			gotEnv    []string
+			gotStdin  string
+			dirExists bool
+		)
+		r.execCmd = func(cmd *exec.Cmd) ([]byte, []byte, error) {
+			gotArgs = append([]string(nil), cmd.Args...)
+			gotDir = cmd.Dir
+			gotEnv = append([]string(nil), cmd.Env...)
+			if cmd.Stdin != nil {
+				b, err := io.ReadAll(cmd.Stdin)
+				if err != nil {
+					return nil, nil, err
+				}
+				gotStdin = string(b)
+			}
+			entries, err := os.ReadDir(cmd.Dir)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected empty temp cmd.Dir, got %v", entries)
+			}
+			dirExists = true
+			return []byte(`{"response":"{\"verdict\":\"SAFE\",\"summary\":\"clean agy\",\"capabilities\":[],\"concerns\":[]}"}`), nil, nil
+		}
+
+		const schema = `{"type":"object"}`
+		out, err := r.Audit(context.Background(), "agy audit prompt body", schema)
+		if err != nil {
+			t.Fatalf("agy Audit failed: %v", err)
+		}
+		if !dirExists {
+			t.Fatal("execCmd was not called with existing temp dir")
+		}
+		if _, err := os.Stat(gotDir); !os.IsNotExist(err) {
+			t.Fatalf("expected temp dir %s to be cleaned up, stat err=%v", gotDir, err)
+		}
+		if gotStdin != "agy audit prompt body" {
+			t.Fatalf("stdin mismatch: got %q", gotStdin)
+		}
+
+		wantArgs := []string{
+			"/usr/local/bin/agy",
+			"--print",
+			"--disable-slash-commands",
+			"--mode", "plan",
+			"--sandbox",
+			"--no-server",
+			"--output-format", "json",
+			"--json-schema", schema,
+		}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("agy args mismatch:\ngot:  %#v\nwant: %#v", gotArgs, wantArgs)
+		}
+
+		envStr := strings.Join(gotEnv, "\n")
+		if strings.Contains(envStr, "SKILLGATE_TEST_LEAK_SECRET") {
+			t.Fatalf("agy env leaked secret variable: %s", envStr)
+		}
+		if !strings.Contains(envStr, "GEMINI_API_KEY=test-gemini-key") {
+			t.Fatalf("agy env missing GEMINI_API_KEY: %s", envStr)
+		}
+		if !strings.Contains(envStr, "TMPDIR="+gotDir) {
+			t.Fatalf("agy env missing TMPDIR=%s: %s", gotDir, envStr)
+		}
+
+		v, err := parseLLMVerdict(out)
+		if err != nil {
+			t.Fatalf("parseLLMVerdict(agy response) failed: %v", err)
+		}
+		if v.Verdict != scanner.VerdictClean || v.Summary != "clean agy" {
+			t.Fatalf("unexpected agy verdict: %+v", v)
+		}
+	})
+
+	t.Run("explicit model appends --model flag", func(t *testing.T) {
+		r := NewAgyRunner("", "gemini-2.5-pro").(*agyRunner)
+		var gotArgs []string
+		r.execCmd = func(cmd *exec.Cmd) ([]byte, []byte, error) {
+			gotArgs = append([]string(nil), cmd.Args...)
+			return []byte(`{"verdict":"SAFE","summary":"ok","capabilities":[],"concerns":[]}`), nil, nil
+		}
+		if _, err := r.Audit(context.Background(), "prompt", `{"type":"object"}`); err != nil {
+			t.Fatalf("agy Audit with model failed: %v", err)
+		}
+		if len(gotArgs) < 2 || gotArgs[len(gotArgs)-2] != "--model" || gotArgs[len(gotArgs)-1] != "gemini-2.5-pro" {
+			t.Fatalf("expected trailing --model gemini-2.5-pro, got %#v", gotArgs)
+		}
+	})
+
+	t.Run("error envelope fails closed", func(t *testing.T) {
+		if _, err := parseLLMVerdict(`{"error":"quota exceeded","response":"{\"verdict\":\"SAFE\",\"summary\":\"ok\",\"capabilities\":[],\"concerns\":[]}"}`); err == nil {
+			t.Fatal("expected error for non-empty error envelope")
+		}
+	})
+}

@@ -36,6 +36,7 @@ func DefaultConfig(homeDir string) Config {
 	home := filepath.Clean(homeDir)
 	claudeSettings := filepath.Join(home, ".claude", "settings.json")
 	geminiSettings := filepath.Join(home, ".gemini", "settings.json")
+	agyHooks := filepath.Join(home, ".gemini", "config", "hooks.json")
 	codexHooks := filepath.Join(home, ".codex", "hooks.json")
 	cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
 
@@ -71,12 +72,14 @@ func DefaultConfig(homeDir string) Config {
 		SharedHookFiles: []string{
 			claudeSettings,
 			geminiSettings,
+			agyHooks,
 			codexHooks,
 			cursorHooks,
 			filepath.Join(home, ".mastracode", "hooks.json"),
 			filepath.Join(home, ".vibe", "hooks.toml"),
 		},
 		HarnessHookPaths: map[string]string{
+			"agy":    agyHooks,
 			"claude": claudeSettings,
 			"codex":  codexHooks,
 			"cursor": cursorHooks,

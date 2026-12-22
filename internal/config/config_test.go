@@ -20,6 +20,7 @@ func TestDefaultConfigAndRoundTrip(t *testing.T) {
 	}
 
 	expectedHooks := map[string]string{
+		"agy":    filepath.Join(tmp, ".gemini", "config", "hooks.json"),
 		"claude": filepath.Join(tmp, ".claude", "settings.json"),
 		"codex":  filepath.Join(tmp, ".codex", "hooks.json"),
 		"cursor": filepath.Join(tmp, ".cursor", "hooks.json"),
