@@ -89,7 +89,9 @@ SkillGate compiles into a **single native Go binary** (~10–15 MB, zero `node_m
   - **Claude Code (`claude`):** `claude -p --tools "" --disable-slash-commands --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json --json-schema ...`
   - **Antigravity CLI (`agy`):** `agy --print --disable-slash-commands --mode plan --sandbox --no-server --output-format json --json-schema ...`
   - **Codex CLI (`codex`):** `codex exec -s read-only --ephemeral --skip-git-repo-check --output-schema ... --json`
+  - **Local / Ollama (`local` / `ollama`):** POSTs to any local OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1/chat/completions`) with strict `json_schema` output, **zero cloud data egress**, and zero CLI flag drift.
   - **None (`none`):** Stage 1 static scan only; new unseen artifacts are held for manual review (fail-closed).
+  - **Strict mode (`strict_mode = true` / `init --strict`):** Disables auto-release even for `CLEAN` unseen skills — Stage 1 + Stage 2 act as a triage report while every new skill still requires Touch ID approval.
   - **Fail-closed:** timeouts, CLI errors, or malformed JSON always yield `REVIEW` — never `CLEAN`.
 - **Hardware-Backed Human Presence (Touch ID):** Privileged state changes (`approve`, `hooks uninstall`, `daemon stop`, `dev-allow`, and installing `REVIEW` skills) require macOS **Touch ID / device owner authentication** via Apple's `LocalAuthentication.framework` (`LAPolicyDeviceOwnerAuthentication`), with zero environment-variable bypasses in production builds.
 - **PreToolUse Self-Protection:** Harness hooks block agent shell commands attempting to invoke `skillgate approve/reject/stop/uninstall/dev-allow`, tamper with `~/.skillgate/*`, or `chmod`/`mv`/`rm` protected skill directories (including `cd` chaining, `env -S`, subshells, redirections, and symlink escapes).
@@ -100,7 +102,7 @@ SkillGate compiles into a **single native Go binary** (~10–15 MB, zero `node_m
 
 - **macOS** (`darwin/arm64` or `darwin/x64`)
 - **Go 1.24+** with Xcode Command Line Tools (`xcode-select --install`, required for `CoreServices.framework`, `LocalAuthentication.framework`, and SQLite cgo)
-- At least one local agent CLI authenticated for Stage 2 LLM auditing: **[Claude Code](https://code.claude.com/)** (`claude`), **Antigravity CLI** (`agy`), and/or **[Codex CLI](https://github.com/openai/codex)** (`codex`) *(Stage 1 static-only auditing also works standalone via `--auditor none` or `skillgate audit --static-only`)*
+- At least one Stage 2 LLM auditor: **[Claude Code](https://code.claude.com/)** (`claude`), **Antigravity CLI** (`agy`), **[Codex CLI](https://github.com/openai/codex)** (`codex`), or a **local OpenAI-compatible server** such as **[Ollama](https://ollama.com/)** / LM Studio (`local` — zero cloud egress). *(Stage 1 static-only auditing also works standalone via `--auditor none` or `skillgate audit --static-only`)*
 
 ---
 
@@ -119,15 +121,16 @@ Make sure `~/.local/bin` is on your `PATH`.
 ### Quickstart
 
 ```bash
-# 1. Interactive setup wizard: choose your Stage 2 auditor (claude / codex / agy / none),
-#    fallback auditor, and harnesses, trust current vetted skills as baseline, and install LaunchAgent:
+# 1. Interactive setup wizard: choose your Stage 2 auditor (claude / codex / agy / local / none),
+#    fallback auditor, strict mode, and harnesses; Stage 1 scans existing skills (skipping any BLOCKED)
+#    before baselining, and installs the macOS LaunchAgent:
 skillgate init --trust-current
 
-#    Or configure non-interactively via flags (e.g., Antigravity CLI primary + Claude fallback):
-skillgate init --trust-current --auditor agy --fallback claude --harnesses all
+#    Or configure non-interactively via flags (e.g., local Ollama with zero cloud egress + strict mode):
+skillgate init --trust-current --auditor local --model qwen2.5-coder:7b --fallback none --strict
 
-# 2. Check daemon, watched roots, trusted hashes, and pending quarantine items:
-skillgate status
+# 2. Run diagnostics (checks config, trust.db, LaunchAgent, daemon, hooks, binary paths, and auditor CLIs):
+skillgate doctor
 
 # 3. Safely install a new skill from GitHub (stages in ~/.skillgate/staging, audits before placing):
 skillgate install owner/repo --skill my-skill --target agents,claude,agy
@@ -139,15 +142,18 @@ skillgate install owner/repo --skill my-skill --target agents,claude,agy
 
 | Command | Description | Touch ID |
 |---|---|:---:|
-| `skillgate init [--trust-current] [--auditor claude\|codex\|agy\|none] [--fallback ...] [--model ...] [--harnesses all\|csv] [--yes]` | Initialize `~/.skillgate/`, interactively (or via flags) select Stage 2 auditor/fallback and target harnesses, merge hooks (creating `.skillgate.bak`), optionally seed baseline trust hashes, and install the `launchd` daemon | — |
-| `skillgate install <git-url\|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini,agy]` | Safely clone with hooks/fsmonitor/submodules disabled into staging, run 2-stage audit, and install if `CLEAN` (or approved `REVIEW`) | On `REVIEW` |
-| `skillgate status` | Show daemon status, watched roots, trusted/blocked counts, and pending quarantine items | — |
+| `skillgate init [--trust-current] [--auditor claude\|codex\|agy\|local\|none] [--fallback ...] [--model ...] [--endpoint ...] [--strict] [--harnesses all\|csv] [--yes]` | Initialize `~/.skillgate/`, interactively (or via flags) select Stage 2 auditor/fallback, strict mode, and target harnesses, merge hooks (`.skillgate.bak`), Stage 1-verified baseline, and install `launchd` daemon | — |
+| `skillgate install <git-url\|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini,agy]` | Safely clone with hooks/fsmonitor/submodules disabled into staging, run 2-stage audit, and install if `CLEAN` (or approved `REVIEW`; always Touch ID in `--strict` mode) | On `REVIEW` / strict |
+| `skillgate status` | Show daemon status, policy flags, watched roots, trusted/blocked counts, and pending quarantine items | — |
+| `skillgate doctor` | Verify config, `trust.db`, `LaunchAgent`, daemon socket, hook JSON & binary path health, and Stage 2 auditor CLI/endpoint availability | — |
 | `skillgate list [--all]` | List currently quarantined items (or full history with `--all`) | — |
 | `skillgate inspect <id> [--full-audit]` | Show static findings, LLM summary, capabilities, extracted URLs, and config diff (`--full-audit` runs chunked Stage 2 on `> 120 KB` artifacts) | — |
-| `skillgate approve <id> [--force]` | Release quarantined artifact and trust its canonical SHA-256 (`--force` required for `BLOCKED`) | **Required** |
+| `skillgate approve <id> [--force] [--yes]` | Release quarantined artifact and trust its canonical SHA-256 (`--force` required for `BLOCKED`, with interactive typed-ID confirmation unless `--yes`) | **Required** |
 | `skillgate reject <id> [--delete]` | Permanently block the artifact's SHA-256 (removing any prior user trust) and optionally delete quarantined payload | — |
 | `skillgate dev-allow <project> [--remove]` | Exempt a local project where you author skills from `chmod 000` locking (auditing still runs) | **Required** |
 | `skillgate audit <path> [--static-only] [--full-audit]` | Standalone one-shot audit (`0` = `CLEAN`, `10` = `REVIEW`, `20` = `BLOCKED`) | — |
+| `skillgate gc [--days N] [--dry-run]` | Prune `audit_events` and resolved quarantine items/payloads older than `N` days (default `retention_days`), remove orphan quarantine dirs, and checkpoint SQLite WAL | — |
+| `skillgate uninstall [--purge] [--yes]` | Cleanly stop & remove the `launchd` LaunchAgent, remove SkillGate hooks from all harnesses, and optionally purge `~/.skillgate` | **Required** |
 | `skillgate hooks install\|uninstall\|status` | Non-destructively install, remove, or inspect SkillGate hooks in Claude Code, Codex, Cursor, Gemini, and Antigravity (`agy`) | On `uninstall` |
 | `skillgate daemon run\|start\|stop\|restart\|logs` | Manage the `dev.notcodev.skillgate` macOS LaunchAgent | On `stop` |
 | `skillgate hook <claude\|codex\|cursor\|gemini\|agy>` | Fast-path stdin hook handler invoked by harnesses | — |
@@ -185,12 +191,23 @@ allowlisted_symlink_roots = [
   "/Users/you/.agents/skills",
 ]
 
-auditor_backend = "claude"     # "claude", "codex", "agy", or "none"
-auditor_model = "sonnet"       # optional model override (empty = CLI default)
-auditor_fallback = "codex"     # "claude", "codex", "agy", or "none"
+auditor_backend = "claude"              # "claude", "codex", "agy", "local" (Ollama), or "none"
+auditor_model = "sonnet"                # optional model override (empty = CLI default)
+auditor_fallback = "codex"              # "claude", "codex", "agy", "local", or "none"
+auditor_endpoint = ""                   # OpenAI-compatible URL for "local" (default http://127.0.0.1:11434/v1/chat/completions)
 auditor_timeout_sec = 45
 notify_auto_release = false
+strict_mode = false                     # true = require Touch ID even for CLEAN unseen skills
+disable_force_approve_blocked = false   # true = completely forbid 'approve --force' on BLOCKED items
+auto_sync_mode = "chmod"                # "chmod" (in-place 000 lock) or "alert" (non-locking alert-only)
+retention_days = 90                     # default retention window for 'skillgate gc'
 ```
+
+### Data & Retention
+
+- `~/.skillgate/trust.db` (`0600`, SQLite WAL) stores canonical SHA-256 hashes, static finding metadata, short LLM summaries, shared-config snapshots, and audit events — **not** full skill source code.
+- Quarantined global skill files live under `~/.skillgate/quarantine/<id>/payload` only while quarantined; `approve` moves them back, and `reject --delete` removes them.
+- Run `skillgate gc [--days 90] [--dry-run]` periodically to prune old `audit_events`, resolved quarantine history/directories, and orphan quarantine dirs, and run `skillgate uninstall [--purge]` for a clean one-command rollback.
 
 Shared harness configs (`~/.gemini/config/hooks.json`, `hooks.json`, `hooks.toml`, and the `"hooks"` subtree of `~/.claude/settings.json` and `~/.gemini/settings.json`) and lockfiles are monitored in **alert/diff mode** — never `chmod 000`-locked so your harness and SkillGate's own hooks are never bricked.
 

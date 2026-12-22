@@ -143,7 +143,11 @@ func installWithIO(ctx context.Context, opts InstallOptions, cfg config.Config, 
 	}
 
 	approvedBy := "auto"
-	switch finalVerdict {
+	effectiveVerdict := finalVerdict
+	if effectiveVerdict == scanner.VerdictClean && cfg.StrictMode && !hasUserOverride {
+		effectiveVerdict = scanner.VerdictReview
+	}
+	switch effectiveVerdict {
 	case scanner.VerdictBlocked:
 		return formatBlockedError(installedName, scanRes, llmVerdict)
 
@@ -155,7 +159,7 @@ func installWithIO(ctx context.Context, opts InstallOptions, cfg config.Config, 
 		}
 
 	default:
-		// REVIEW (and fail-closed for any unexpected verdict value).
+		// REVIEW (including strict_mode CLEAN holds and fail-closed for any unexpected verdict).
 		writeReviewSummary(stdout, installedName, targets, scanRes, llmVerdict)
 		if opts.Interactive {
 			confirmed, promptErr := promptConfirm(stdin, stdout, installedName, targets)

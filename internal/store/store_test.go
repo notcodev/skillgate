@@ -583,3 +583,61 @@ func TestConcurrentReaderWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStoreGCPruneAndCheckpoint(t *testing.T) {
+	st, _ := openTestStore(t)
+
+	// Insert old and recent audit events directly to control timestamps.
+	now := time.Now().Unix()
+	oldTS := now - 100*86400
+	if _, err := st.db.Exec(
+		`INSERT INTO audit_events (kind, artifact_path, sha256, detail, created_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)`,
+		"old_evt", "/a", "s1", "old", oldTS,
+		"new_evt", "/b", "s2", "new", now,
+	); err != nil {
+		t.Fatalf("seed audit_events: %v", err)
+	}
+
+	cutoff := now - 90*86400
+	cnt, err := st.CountOldEvents(cutoff)
+	if err != nil || cnt != 1 {
+		t.Fatalf("CountOldEvents = (%d, %v), want (1, nil)", cnt, err)
+	}
+	pruned, err := st.PruneOldEvents(cutoff)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneOldEvents = (%d, %v), want (1, nil)", pruned, err)
+	}
+
+	// Quarantine items: old approved (prunable), old review (active, must NOT be listed/deleted), recent approved (keep).
+	for _, it := range []QuarantineItem{
+		{ID: "q-old-app", Name: "old-app", Channel: "global", OriginalPath: "/x/1", Mode: ModeMove, Status: StatusApproved, CreatedAt: oldTS, UpdatedAt: oldTS},
+		{ID: "q-old-rev", Name: "old-rev", Channel: "global", OriginalPath: "/x/2", Mode: ModeMove, Status: StatusReview, CreatedAt: oldTS, UpdatedAt: oldTS},
+		{ID: "q-new-app", Name: "new-app", Channel: "global", OriginalPath: "/x/3", Mode: ModeMove, Status: StatusApproved, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.UpsertQuarantine(it); err != nil {
+			t.Fatalf("UpsertQuarantine %s: %v", it.ID, err)
+		}
+	}
+
+	oldResolved, err := st.ListResolvedQuarantineOlderThan(cutoff)
+	if err != nil || len(oldResolved) != 1 || oldResolved[0].ID != "q-old-app" {
+		t.Fatalf("ListResolvedQuarantineOlderThan = (%+v, %v), want [q-old-app]", oldResolved, err)
+	}
+	if err := st.DeleteResolvedQuarantine("q-old-app"); err != nil {
+		t.Fatalf("DeleteResolvedQuarantine: %v", err)
+	}
+	// Attempting to delete active review item must be a no-op.
+	if err := st.DeleteResolvedQuarantine("q-old-rev"); err != nil {
+		t.Fatalf("DeleteResolvedQuarantine active: %v", err)
+	}
+	ids, err := st.AllQuarantineIDs()
+	if err != nil {
+		t.Fatalf("AllQuarantineIDs: %v", err)
+	}
+	if ids["q-old-app"] || !ids["q-old-rev"] || !ids["q-new-app"] {
+		t.Fatalf("unexpected remaining IDs: %#v", ids)
+	}
+	if err := st.CheckpointWAL(); err != nil {
+		t.Fatalf("CheckpointWAL: %v", err)
+	}
+}

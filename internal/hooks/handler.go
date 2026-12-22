@@ -676,7 +676,7 @@ func checkSkillgateCommand(args []string) string {
 	}
 	sub := args[idx]
 	switch sub {
-	case "list", "ls", "status", "inspect", "show", "audit", "help", "version":
+	case "list", "ls", "status", "inspect", "show", "audit", "doctor", "help", "version":
 		return ""
 	case "daemon":
 		if firstNonFlagArg(args[idx+1:]) == "status" {

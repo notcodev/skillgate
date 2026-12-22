@@ -29,7 +29,7 @@ This document summarizes SkillGate's security model, package structure, and desi
 | `internal/artifact` | Channel/Kind detection, Channel 3 hidden-dir & lockfile scoping, canonical SHA-256 tree hash, symlink cycle/escape detection, `settings.json` `"hooks"` subtree hashing |
 | `internal/store` | SQLite WAL persistence (`trusted_hashes`, `blocked_hashes`, `quarantine_items`, `path_cache`, `config_snapshots`, `audit_events`) |
 | `internal/scanner` | Stage 1 deterministic IOC/risk scanner (LeaderboardCoup IOCs, binary magic headers, UTF-16/NUL bypass protection, UGC pipe-to-shell guard, 120 KB text cap) |
-| `internal/auditor` | Stage 2 isolated read-only LLM auditor (`claude -p`, `agy --print --mode plan --sandbox`, and `codex exec`), 128-bit CSPRNG delimiters, prioritized 120 KB packer + `--full-audit` chunker, bounded stdout/stderr & `WaitDelay` |
+| `internal/auditor` | Stage 2 isolated read-only LLM auditor (`claude -p`, `agy --print --mode plan --sandbox`, `codex exec`, and zero-egress `local`/Ollama OpenAI-compatible HTTP backend), 128-bit CSPRNG delimiters, prioritized 120 KB packer + `--full-audit` chunker, bounded stdout/stderr & `WaitDelay` |
 | `internal/quarantine` | Atomic `mv`, top-down `chmod 000` lock/restore with symlink-root protection, unified diff for alert-only configs |
 | `internal/notify` | Injection-safe macOS notifications via constant `osascript` + `--` argv passing |
 | `internal/auth` | Objective-C/cgo bridge (`-fobjc-arc`) to Apple `LocalAuthentication.framework` |

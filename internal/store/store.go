@@ -498,6 +498,91 @@ func (s *Store) Stats() (trustedCount, blockedCount, pendingCount int, err error
 	return trustedCount, blockedCount, pendingCount, nil
 }
 
+// CountOldEvents returns the number of audit_events rows older than olderThanUnix.
+func (s *Store) CountOldEvents(olderThanUnix int64) (int64, error) {
+	var n int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE created_at < ?`, olderThanUnix).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count old audit events: %w", err)
+	}
+	return n, nil
+}
+
+// PruneOldEvents deletes audit_events rows older than olderThanUnix and returns the number removed.
+func (s *Store) PruneOldEvents(olderThanUnix int64) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM audit_events WHERE created_at < ?`, olderThanUnix)
+	if err != nil {
+		return 0, fmt.Errorf("prune old audit events: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// ListResolvedQuarantineOlderThan returns approved/rejected quarantine items updated before olderThanUnix.
+func (s *Store) ListResolvedQuarantineOlderThan(olderThanUnix int64) ([]QuarantineItem, error) {
+	rows, err := s.db.Query(
+		`SELECT `+quarantineColumns+`
+		 FROM quarantine_items
+		 WHERE status IN (?, ?) AND updated_at < ?
+		 ORDER BY updated_at ASC`,
+		string(StatusApproved), string(StatusRejected), olderThanUnix,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list old resolved quarantine items: %w", err)
+	}
+	defer rows.Close()
+
+	var items []QuarantineItem
+	for rows.Next() {
+		item, err := scanQuarantineItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan old resolved quarantine item: %w", err)
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// DeleteResolvedQuarantine deletes a resolved (approved/rejected) quarantine record by ID.
+func (s *Store) DeleteResolvedQuarantine(id string) error {
+	if id == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM quarantine_items WHERE id = ? AND status IN (?, ?)`,
+		id, string(StatusApproved), string(StatusRejected),
+	)
+	if err != nil {
+		return fmt.Errorf("delete resolved quarantine %q: %w", id, err)
+	}
+	return nil
+}
+
+// AllQuarantineIDs returns a set of every quarantine item ID currently recorded in SQLite.
+func (s *Store) AllQuarantineIDs() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT id FROM quarantine_items`)
+	if err != nil {
+		return nil, fmt.Errorf("list quarantine ids: %w", err)
+	}
+	defer rows.Close()
+
+	ids := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan quarantine id: %w", err)
+		}
+		ids[id] = true
+	}
+	return ids, rows.Err()
+}
+
+// CheckpointWAL truncates the SQLite WAL file after pruning.
+func (s *Store) CheckpointWAL() error {
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		return fmt.Errorf("checkpoint WAL: %w", err)
+	}
+	return nil
+}
+
 func scanQuarantineItem(r rowScanner) (QuarantineItem, error) {
 	var item QuarantineItem
 	var mode, status string

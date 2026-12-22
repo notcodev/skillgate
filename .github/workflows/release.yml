@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-darwin:
+    name: Build & Publish macOS Release (arm64 + amd64)
+    runs-on: macos-15
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify tests
+        run: go test -race -count=1 ./...
+
+      - name: Build arm64 & amd64 release archives
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          for ARCH in arm64 amd64; do
+            DIST="skillgate_${VERSION}_darwin_${ARCH}"
+            mkdir -p "dist/${DIST}"
+            GOOS=darwin GOARCH="${ARCH}" go build -trimpath -o "dist/${DIST}/skillgate" ./cmd/skillgate
+            file "dist/${DIST}/skillgate"
+            cp README.md LICENSE SECURITY.md "dist/${DIST}/"
+            tar -C dist -czf "dist/${DIST}.tar.gz" "${DIST}"
+          done
+          (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

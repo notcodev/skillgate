@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -802,6 +803,89 @@ func TestNewAgyRunnerFlagsIsolationAndCleanup(t *testing.T) {
 	t.Run("error envelope fails closed", func(t *testing.T) {
 		if _, err := parseLLMVerdict(`{"error":"quota exceeded","response":"{\"verdict\":\"SAFE\",\"summary\":\"ok\",\"capabilities\":[],\"concerns\":[]}"}`); err == nil {
 			t.Fatal("expected error for non-empty error envelope")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewLocalRunnerOpenAIAndOllamaResponses(t *testing.T) {
+	t.Run("openai chat completions schema and bearer key", func(t *testing.T) {
+		t.Setenv("LOCAL_LLM_API_KEY", "local-secret")
+		var gotAuth, gotModel, gotURL string
+		r := NewLocalRunner("http://127.0.0.1:11434/v1/chat/completions", "qwen2.5-coder:7b").(*localRunner)
+		r.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				gotAuth = req.Header.Get("Authorization")
+				gotURL = req.URL.String()
+				bodyBytes, _ := io.ReadAll(req.Body)
+				var payload map[string]any
+				_ = json.Unmarshal(bodyBytes, &payload)
+				gotModel, _ = payload["model"].(string)
+				respJSON := `{"choices":[{"message":{"content":"{\"verdict\":\"SAFE\",\"summary\":\"local ok\",\"capabilities\":[],\"concerns\":[]}"}}]}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(respJSON)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+
+		out, err := r.Audit(context.Background(), "audit prompt", verdictSchemaJSON)
+		if err != nil {
+			t.Fatalf("local Audit failed: %v", err)
+		}
+		if gotAuth != "Bearer local-secret" || gotModel != "qwen2.5-coder:7b" || gotURL != "http://127.0.0.1:11434/v1/chat/completions" {
+			t.Fatalf("unexpected request metadata: auth=%q model=%q url=%q", gotAuth, gotModel, gotURL)
+		}
+		v, err := parseLLMVerdict(out)
+		if err != nil || v.Verdict != scanner.VerdictClean || v.Summary != "local ok" {
+			t.Fatalf("unexpected parsed verdict: (%+v, %v)", v, err)
+		}
+	})
+
+	t.Run("ollama /api/chat shape and HTTP error fail closed", func(t *testing.T) {
+		r := NewLocalRunner("http://127.0.0.1:11434/api/chat", "").(*localRunner)
+		r.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				respJSON := `{"message":{"content":"{\"verdict\":\"REVIEW\",\"summary\":\"needs look\",\"capabilities\":[\"exec\"],\"concerns\":[\"runs sh\"]}"}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(respJSON)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		out, err := r.Audit(context.Background(), "prompt", verdictSchemaJSON)
+		if err != nil {
+			t.Fatalf("ollama shape failed: %v", err)
+		}
+		v, err := parseLLMVerdict(out)
+		if err != nil || v.Verdict != scanner.VerdictReview {
+			t.Fatalf("unexpected ollama verdict: (%+v, %v)", v, err)
+		}
+
+		// Non-200 status must error -> fail closed.
+		r.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Body:       io.NopCloser(strings.NewReader("model loading")),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		if _, err := r.Audit(context.Background(), "prompt", verdictSchemaJSON); err == nil {
+			t.Fatal("expected error for HTTP 503")
+		}
+	})
+
+	t.Run("rejects invalid endpoint scheme", func(t *testing.T) {
+		r := NewLocalRunner("file:///etc/passwd", "x").(*localRunner)
+		if _, err := r.Audit(context.Background(), "prompt", verdictSchemaJSON); err == nil {
+			t.Fatal("expected error for non-http endpoint scheme")
 		}
 	})
 }

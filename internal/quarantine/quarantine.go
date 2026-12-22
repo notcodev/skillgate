@@ -85,16 +85,21 @@ func NewManager(quarantineDir string, st *store.Store, suppress SuppressFunc) *M
 
 // Quarantine isolates art according to its channel and records the item in Store.
 func (m *Manager) Quarantine(art artifact.Artifact, sha256 string) (store.QuarantineItem, error) {
+	mode, err := modeForChannel(art.Channel)
+	if err != nil {
+		return store.QuarantineItem{}, err
+	}
+	return m.QuarantineWithMode(art, sha256, mode)
+}
+
+// QuarantineWithMode isolates art using an explicit QuarantineMode override
+// (for example, ModeAlertOnly when auto_sync_mode="alert" is configured).
+func (m *Manager) QuarantineWithMode(art artifact.Artifact, sha256 string, mode store.QuarantineMode) (store.QuarantineItem, error) {
 	if m == nil || m.store == nil {
 		return store.QuarantineItem{}, errors.New("quarantine store cannot be nil")
 	}
 	if strings.TrimSpace(art.Root) == "" {
 		return store.QuarantineItem{}, errors.New("artifact root cannot be empty")
-	}
-
-	mode, err := modeForChannel(art.Channel)
-	if err != nil {
-		return store.QuarantineItem{}, err
 	}
 
 	origPath := cleanAbsPath(art.Root)
@@ -180,13 +185,15 @@ func (m *Manager) Release(item store.QuarantineItem) error {
 
 	case store.ModeAlertOnly:
 		origPath := cleanAbsPath(item.OriginalPath)
-		currBytes, err := os.ReadFile(origPath)
-		if err == nil {
-			if err := m.store.PutConfigSnapshot(origPath, item.SHA256, string(currBytes)); err != nil {
-				return fmt.Errorf("update approved snapshot for %s: %w", origPath, err)
+		if info, statErr := os.Stat(origPath); statErr == nil && !info.IsDir() {
+			currBytes, err := os.ReadFile(origPath)
+			if err == nil {
+				if err := m.store.PutConfigSnapshot(origPath, item.SHA256, string(currBytes)); err != nil {
+					return fmt.Errorf("update approved snapshot for %s: %w", origPath, err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("read %s for snapshot update: %w", origPath, err)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("read %s for snapshot update: %w", origPath, err)
 		}
 		item.Status = store.StatusApproved
 		item.UpdatedAt = now
@@ -413,24 +420,26 @@ func (m *Manager) quarantineAlertOnly(id, name string, art artifact.Artifact, or
 	if err != nil {
 		return store.QuarantineItem{}, fmt.Errorf("lstat %s: %w", origPath, err)
 	}
-	if info.IsDir() {
-		return store.QuarantineItem{}, fmt.Errorf("alert-only artifact must be a file: %s", origPath)
-	}
-
-	currBytes, err := os.ReadFile(origPath)
-	if err != nil {
-		return store.QuarantineItem{}, fmt.Errorf("read %s: %w", origPath, err)
-	}
-	currContent := string(currBytes)
-
-	_, prevContent, found, err := m.store.GetConfigSnapshot(origPath)
-	if err != nil {
-		return store.QuarantineItem{}, err
-	}
-
 	diffText := ""
-	if !found || prevContent != currContent {
-		diffText = unifiedDiff(filepath.Base(origPath), prevContent, currContent, found)
+	if info.IsDir() {
+		if art.Channel == artifact.ChannelSharedConfig || art.Channel == artifact.ChannelLockfile {
+			return store.QuarantineItem{}, fmt.Errorf("alert-only artifact must be a file: %s", origPath)
+		}
+	} else {
+		currBytes, err := os.ReadFile(origPath)
+		if err != nil {
+			return store.QuarantineItem{}, fmt.Errorf("read %s: %w", origPath, err)
+		}
+		currContent := string(currBytes)
+
+		_, prevContent, found, err := m.store.GetConfigSnapshot(origPath)
+		if err != nil {
+			return store.QuarantineItem{}, err
+		}
+
+		if !found || prevContent != currContent {
+			diffText = unifiedDiff(filepath.Base(origPath), prevContent, currContent, found)
+		}
 	}
 
 	item := store.QuarantineItem{

@@ -30,9 +30,25 @@ const defaultLLMConcurrency = 2
 var (
 	// ErrBlockedRequiresForce is returned when Approve is called on a BLOCKED item without force=true.
 	ErrBlockedRequiresForce = errors.New("artifact is BLOCKED; pass force=true to approve")
+	// ErrForceApproveDisabled is returned when Approve(force=true) is disallowed by config.
+	ErrForceApproveDisabled = errors.New("force-approving BLOCKED artifacts is disabled by config (disable_force_approve_blocked=true)")
 	// ErrNotArtifact is returned when ProcessPath is invoked for a path outside watched channels.
 	ErrNotArtifact = errors.New("path is not a watched skillgate artifact")
 )
+
+// BaselineFinding records a suspicious artifact encountered during InitBaselineWithReport.
+type BaselineFinding struct {
+	Path    string          `json:"path"`
+	Verdict scanner.Verdict `json:"verdict"`
+	Reason  string          `json:"reason"`
+}
+
+// BaselineReport summarizes the outcome of baseline seeding after Stage 1 static scanning.
+type BaselineReport struct {
+	Trusted        int               `json:"trusted"`
+	SkippedBlocked []BaselineFinding `json:"skipped_blocked,omitempty"`
+	WarnedReview   []BaselineFinding `json:"warned_review,omitempty"`
+}
 
 var baselineSkipDirs = map[string]bool{
 	".git":          true,
@@ -284,6 +300,8 @@ func (e *Engine) ProcessPath(ctx context.Context, path string) (*store.Quarantin
 		verdict, staticJSON, llmJSON, procErr = e.processDevAllowed(ctx, *art, hashRes, statInfo, statErr)
 	case art.Channel == artifact.ChannelGlobal:
 		item, verdict, procErr = e.processMove(ctx, *art, hashRes, statInfo, statErr)
+	case art.Channel == artifact.ChannelAutoSync && strings.EqualFold(strings.TrimSpace(e.cfg.AutoSyncMode), "alert"):
+		item, verdict, procErr = e.processAlertOnly(ctx, *art, hashRes)
 	case art.Channel == artifact.ChannelAutoSync || art.Channel == artifact.ChannelProject:
 		item, verdict, procErr = e.processInPlace(ctx, *art, hashRes, statInfo, statErr)
 	case art.Channel == artifact.ChannelSharedConfig || art.Channel == artifact.ChannelLockfile:
@@ -371,8 +389,13 @@ func (e *Engine) Approve(id string, force bool) error {
 		return fmt.Errorf("quarantine item %s is already %s", id, item.Status)
 	}
 
-	if item.Status == store.StatusBlocked && !force {
-		return fmt.Errorf("%w: %s (%s)", ErrBlockedRequiresForce, item.ID, item.Name)
+	if item.Status == store.StatusBlocked {
+		if e.cfg.DisableForceApproveBlocked {
+			return fmt.Errorf("%w: %s (%s)", ErrForceApproveDisabled, item.ID, item.Name)
+		}
+		if !force {
+			return fmt.Errorf("%w: %s (%s)", ErrBlockedRequiresForce, item.ID, item.Name)
+		}
 	}
 
 	if e.au == nil {
@@ -433,9 +456,19 @@ func (e *Engine) Reject(id string, deleteFiles bool) error {
 	return nil
 }
 
-// InitBaseline walks configured directories and records existing artifacts as trusted
-// with approved_by="baseline", storing snapshots for shared configs and lockfiles.
+// InitBaseline walks configured directories, runs Stage 1 static scanning to skip any
+// BLOCKED artifacts, and records remaining existing artifacts as trusted with
+// approved_by="baseline". Use InitBaselineWithReport for detailed skipped/warned lists.
 func (e *Engine) InitBaseline(ctx context.Context) (int, error) {
+	rep, err := e.InitBaselineWithReport(ctx)
+	return rep.Trusted, err
+}
+
+// InitBaselineWithReport walks configured directories, runs Stage 1 static scanning on
+// every discovered skill/plugin, refuses to baseline any artifact with a BLOCKED floor,
+// records warnings for REVIEW-floor artifacts, and baselines clean/non-blocked hashes.
+func (e *Engine) InitBaselineWithReport(ctx context.Context) (BaselineReport, error) {
+	var report BaselineReport
 	seenHashes := make(map[string]bool)
 	seenPaths := make(map[string]bool)
 	autoSyncSet := makeCleanPathSet(e.cfg.AutoSyncDirs)
@@ -461,13 +494,15 @@ func (e *Engine) InitBaseline(ctx context.Context) (int, error) {
 			return fmt.Errorf("lstat %s: %w", clean, err)
 		}
 
-		var sha string
+		var (
+			sha     string
+			hashRes artifact.HashResult
+		)
 		if isSharedHook {
 			sha, err = artifact.HashSharedHookSubtree(clean)
 		} else {
-			var h artifact.HashResult
-			h, err = artifact.HashTree(clean, e.cfg.AllowlistedSymlinkRoots)
-			sha = h.SHA256
+			hashRes, err = artifact.HashTree(clean, e.cfg.AllowlistedSymlinkRoots)
+			sha = hashRes.SHA256
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
@@ -477,6 +512,31 @@ func (e *Engine) InitBaseline(ctx context.Context) (int, error) {
 		}
 
 		seenPaths[clean] = true
+
+		// Run Stage 1 static IOC check on skills/plugins so init --trust-current never
+		// blindly trusts an already-infected artifact.
+		if !isSharedHook && !isLockfile {
+			if scanRes, scanErr := scanner.ScanDir(clean, e.cfg.AllowlistedDomains, hashRes); scanErr == nil {
+				switch scanRes.Floor {
+				case scanner.VerdictBlocked:
+					reason := summarizeScanFindings(scanRes, scanner.SevCritical)
+					report.SkippedBlocked = append(report.SkippedBlocked, BaselineFinding{
+						Path:    clean,
+						Verdict: scanner.VerdictBlocked,
+						Reason:  reason,
+					})
+					e.logEvent("baseline_skipped_blocked", clean, sha, reason)
+					return nil
+				case scanner.VerdictReview:
+					report.WarnedReview = append(report.WarnedReview, BaselineFinding{
+						Path:    clean,
+						Verdict: scanner.VerdictReview,
+						Reason:  summarizeScanFindings(scanRes, scanner.SevWarning),
+					})
+				}
+			}
+		}
+
 		if isSharedHook || isLockfile {
 			if data, rerr := os.ReadFile(clean); rerr == nil {
 				if err := e.st.PutConfigSnapshot(clean, sha, string(data)); err != nil {
@@ -514,33 +574,60 @@ func (e *Engine) InitBaseline(ctx context.Context) (int, error) {
 	// 1. Shared hook configs.
 	for _, f := range e.cfg.SharedHookFiles {
 		if err := record(f, artifact.ChannelSharedConfig, true, false); err != nil {
-			return len(seenHashes), err
+			report.Trusted = len(seenHashes)
+			return report, err
 		}
 	}
 
 	// 2. AutoSyncDirs (before GlobalSkillDirs because synced dirs live inside global dirs).
 	for _, dir := range e.cfg.AutoSyncDirs {
 		if err := e.walkBaselineWatchedDir(ctx, dir, artifact.ChannelAutoSync, nil, sharedHookSet, lockfileNames, record); err != nil {
-			return len(seenHashes), err
+			report.Trusted = len(seenHashes)
+			return report, err
 		}
 	}
 
 	// 3. GlobalSkillDirs (skipping nested AutoSyncDirs).
 	for _, dir := range e.cfg.GlobalSkillDirs {
 		if err := e.walkBaselineWatchedDir(ctx, dir, artifact.ChannelGlobal, autoSyncSet, sharedHookSet, lockfileNames, record); err != nil {
-			return len(seenHashes), err
+			report.Trusted = len(seenHashes)
+			return report, err
 		}
 	}
 
 	// 4. ProjectRoots (strictly inside hidden harness subdirectories).
 	for _, root := range e.cfg.ProjectRoots {
 		if err := e.walkBaselineProjectRoot(ctx, root, sharedHookSet, lockfileNames, record); err != nil {
-			return len(seenHashes), err
+			report.Trusted = len(seenHashes)
+			return report, err
 		}
 	}
 
-	e.logEvent("baseline_init", "", "", fmt.Sprintf("trusted=%d", len(seenHashes)))
-	return len(seenHashes), nil
+	report.Trusted = len(seenHashes)
+	e.logEvent("baseline_init", "", "", fmt.Sprintf("trusted=%d skipped_blocked=%d warned_review=%d",
+		report.Trusted, len(report.SkippedBlocked), len(report.WarnedReview)))
+	return report, nil
+}
+
+func summarizeScanFindings(scan scanner.ScanResult, preferred scanner.Severity) string {
+	var parts []string
+	for _, f := range scan.Findings {
+		if f.Severity == preferred {
+			parts = append(parts, fmt.Sprintf("%s (%s)", f.RuleID, f.Path))
+		}
+	}
+	if len(parts) == 0 {
+		for _, f := range scan.Findings {
+			parts = append(parts, fmt.Sprintf("%s (%s)", f.RuleID, f.Path))
+		}
+	}
+	if len(parts) == 0 {
+		return string(scan.Floor)
+	}
+	if len(parts) > 3 {
+		parts = append(parts[:3], fmt.Sprintf("+%d more", len(parts)-3))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Inspect returns the stored static, LLM, diff, and quarantine metadata for id.
@@ -781,7 +868,7 @@ func (e *Engine) processInPlace(ctx context.Context, art artifact.Artifact, hash
 }
 
 func (e *Engine) processAlertOnly(ctx context.Context, art artifact.Artifact, hashRes artifact.HashResult) (*store.QuarantineItem, scanner.Verdict, error) {
-	item, err := e.qm.Quarantine(art, hashRes.SHA256)
+	item, err := e.qm.QuarantineWithMode(art, hashRes.SHA256, store.ModeAlertOnly)
 	if err != nil {
 		return nil, "", err
 	}
@@ -797,7 +884,11 @@ func (e *Engine) processAlertOnly(ctx context.Context, art artifact.Artifact, ha
 		v, lv, llmErr := e.runStage2(ctx, art.Root, "", scanRes)
 		llmVerdict = lv
 		if llmErr == nil {
-			finalVerdict = scanner.MaxVerdict(scanner.VerdictReview, v)
+			if art.Channel == artifact.ChannelAutoSync {
+				finalVerdict = v
+			} else {
+				finalVerdict = scanner.MaxVerdict(scanner.VerdictReview, v)
+			}
 		} else {
 			llmVerdict = auditor.LLMVerdict{
 				Verdict:  scanner.VerdictReview,
@@ -811,6 +902,12 @@ func (e *Engine) processAlertOnly(ctx context.Context, art artifact.Artifact, ha
 			Summary:  "static scan failed; held for review",
 			RawError: scanErr.Error(),
 		}
+	}
+
+	if art.Channel == artifact.ChannelAutoSync && finalVerdict == scanner.VerdictClean {
+		item.LLMVerdictJSON = marshalJSON(llmVerdict)
+		info, statErr := os.Lstat(art.Root)
+		return e.finalizeQuarantinedItem(item, art, hashRes.SHA256, finalVerdict, llmVerdict, info, statErr)
 	}
 
 	if resolved, rv, ok, err := e.checkExternallyResolved(item.ID); err == nil && ok {
@@ -877,6 +974,16 @@ func (e *Engine) finalizeQuarantinedItem(
 
 	switch finalVerdict {
 	case scanner.VerdictClean:
+		if e.cfg.StrictMode {
+			item.Status = store.StatusReview
+			item.UpdatedAt = time.Now().Unix()
+			if err := e.st.UpsertQuarantine(item); err != nil {
+				return nil, "", err
+			}
+			e.logEvent("quarantined_strict_review", item.OriginalPath, sha, "strict_mode: held CLEAN artifact for Touch ID approval")
+			e.sendNotification("SkillGate REVIEW (strict)", fmt.Sprintf("Strict mode held %s for Touch ID approval", art.Name), false)
+			return &item, scanner.VerdictReview, nil
+		}
 		// Persist static findings and LLM summary before Release so Inspect retains them on auto-released items.
 		item.UpdatedAt = time.Now().Unix()
 		if err := e.st.UpsertQuarantine(item); err != nil {

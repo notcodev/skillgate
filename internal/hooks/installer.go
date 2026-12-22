@@ -21,11 +21,12 @@ const (
 
 // HarnessHookStatus reports whether skillgate hooks are installed for a harness config file.
 type HarnessHookStatus struct {
-	Harness   string `json:"harness"`
-	Path      string `json:"path"`
-	Exists    bool   `json:"exists"`
-	Installed bool   `json:"installed"`
-	Error     string `json:"error,omitempty"`
+	Harness      string   `json:"harness"`
+	Path         string   `json:"path"`
+	Exists       bool     `json:"exists"`
+	Installed    bool     `json:"installed"`
+	CommandPaths []string `json:"command_paths,omitempty"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type hookEventSpec struct {
@@ -160,6 +161,7 @@ func StatusAll(cfg config.Config) ([]HarnessHookStatus, error) {
 		st.Exists = pc.exists
 		if pc.exists {
 			st.Installed = isHarnessInstalled(h, pc.root)
+			st.CommandPaths = extractSkillgateBinPaths(h, pc.root)
 		}
 		statuses = append(statuses, st)
 	}
@@ -662,4 +664,62 @@ func sortedHarnesses(m map[string]string) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+func extractSkillgateBinPaths(harness string, root map[string]any) []string {
+	specs, err := harnessSpecs(harness)
+	if err != nil {
+		return nil
+	}
+	rawHooks, ok := root[hooksContainerKey(harness)]
+	if !ok || rawHooks == nil {
+		return nil
+	}
+	hooksObj, ok := rawHooks.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var paths []string
+	addFromCmd := func(cmd string) {
+		if !isSkillgateCommand(cmd, harness) {
+			return
+		}
+		words := splitShellWords(cmd)
+		if len(words) > 0 && !seen[words[0]] {
+			seen[words[0]] = true
+			paths = append(paths, words[0])
+		}
+	}
+
+	for _, spec := range specs {
+		arr, ok := hooksObj[spec.eventKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if spec.flat {
+				if cmd, ok := m["command"].(string); ok {
+					addFromCmd(cmd)
+				}
+				continue
+			}
+			if rawInner, ok := m["hooks"].([]any); ok {
+				for _, h := range rawInner {
+					if hm, ok := h.(map[string]any); ok {
+						if cmd, ok := hm["command"].(string); ok {
+							addFromCmd(cmd)
+						}
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(paths)
+	return paths
 }

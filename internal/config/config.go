@@ -24,11 +24,16 @@ type Config struct {
 	AllowlistedSymlinkRoots []string          `toml:"allowlisted_symlink_roots"`
 	AllowlistedDomains      []string          `toml:"allowlisted_domains"`
 	DevAllowedProjects      []string          `toml:"dev_allowed_projects"`
-	AuditorBackend          string            `toml:"auditor_backend"`
-	AuditorModel            string            `toml:"auditor_model"`
-	AuditorFallback         string            `toml:"auditor_fallback"`
-	AuditorTimeoutSec       int               `toml:"auditor_timeout_sec"`
-	NotifyAutoRelease       bool              `toml:"notify_auto_release"`
+	AuditorBackend             string            `toml:"auditor_backend"`
+	AuditorModel               string            `toml:"auditor_model"`
+	AuditorFallback            string            `toml:"auditor_fallback"`
+	AuditorEndpoint            string            `toml:"auditor_endpoint"`
+	AuditorTimeoutSec          int               `toml:"auditor_timeout_sec"`
+	NotifyAutoRelease          bool              `toml:"notify_auto_release"`
+	StrictMode                 bool              `toml:"strict_mode"`
+	DisableForceApproveBlocked bool              `toml:"disable_force_approve_blocked"`
+	AutoSyncMode               string            `toml:"auto_sync_mode"`
+	RetentionDays              int               `toml:"retention_days"`
 }
 
 // DefaultConfig returns the default skillgate configuration anchored to homeDir.
@@ -107,12 +112,17 @@ func DefaultConfig(homeDir string) Config {
 			"localhost",
 			"127.0.0.1",
 		},
-		DevAllowedProjects: []string{},
-		AuditorBackend:     "claude",
-		AuditorModel:       "sonnet",
-		AuditorFallback:    "codex",
-		AuditorTimeoutSec:  45,
-		NotifyAutoRelease:  false,
+		DevAllowedProjects:         []string{},
+		AuditorBackend:             "claude",
+		AuditorModel:               "sonnet",
+		AuditorFallback:            "codex",
+		AuditorEndpoint:            "",
+		AuditorTimeoutSec:          45,
+		NotifyAutoRelease:          false,
+		StrictMode:                 false,
+		DisableForceApproveBlocked: false,
+		AutoSyncMode:               "chmod",
+		RetentionDays:              90,
 	}
 }
 
@@ -124,6 +134,12 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.HarnessHookPaths == nil {
 		cfg.HarnessHookPaths = map[string]string{}
+	}
+	if strings.TrimSpace(cfg.AutoSyncMode) == "" {
+		cfg.AutoSyncMode = "chmod"
+	}
+	if cfg.RetentionDays <= 0 {
+		cfg.RetentionDays = 90
 	}
 	return cfg, nil
 }

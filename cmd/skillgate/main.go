@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -33,7 +35,7 @@ import (
 )
 
 const (
-	appVersion = "0.2.0"
+	appVersion = "0.3.0"
 
 	exitOK      = 0
 	exitErr     = 1
@@ -52,6 +54,8 @@ type cliDeps struct {
 	homeDir            func() (string, error)
 	binPath            func() (string, error)
 	lookPath           func(string) (string, error)
+	checkCLI           func(bin string) error
+	checkHTTP          func(endpoint string) error
 	newAuth            func() auth.Authenticator
 	newAuditor         func(cfg config.Config) *auditor.Auditor
 	newNotifier        func() notify.Notifier
@@ -70,6 +74,8 @@ func defaultDeps() cliDeps {
 		homeDir:            os.UserHomeDir,
 		binPath:            os.Executable,
 		lookPath:           exec.LookPath,
+		checkCLI:           defaultCheckCLI,
+		checkHTTP:          defaultCheckHTTP,
 		newAuth:            auth.NewSystemAuthenticator,
 		newAuditor:         buildAuditor,
 		newNotifier:        notify.NewMacNotifier,
@@ -92,8 +98,8 @@ func defaultDeps() cliDeps {
 }
 
 func buildAuditor(cfg config.Config) *auditor.Auditor {
-	primary := makeRunner(cfg.AuditorBackend, cfg.AuditorModel)
-	fallback := makeRunner(cfg.AuditorFallback, "")
+	primary := makeRunner(cfg.AuditorBackend, cfg.AuditorModel, cfg.AuditorEndpoint)
+	fallback := makeRunner(cfg.AuditorFallback, "", cfg.AuditorEndpoint)
 	timeout := time.Duration(cfg.AuditorTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 45 * time.Second
@@ -101,7 +107,7 @@ func buildAuditor(cfg config.Config) *auditor.Auditor {
 	return auditor.New(primary, fallback, timeout)
 }
 
-func makeRunner(backend, model string) auditor.Runner {
+func makeRunner(backend, model, endpoint string) auditor.Runner {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "claude":
 		return auditor.NewClaudeRunner("", model)
@@ -109,9 +115,49 @@ func makeRunner(backend, model string) auditor.Runner {
 		return auditor.NewCodexRunner("")
 	case "agy":
 		return auditor.NewAgyRunner("", model)
+	case "local", "ollama":
+		return auditor.NewLocalRunner(endpoint, model)
 	default:
 		return nil
 	}
+}
+
+func defaultCheckCLI(bin string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	if err := cmd.Run(); err != nil {
+		// Some CLIs use --help instead of --version.
+		cmd2 := exec.CommandContext(ctx, bin, "--help")
+		if err2 := cmd2.Run(); err2 != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func defaultCheckHTTP(endpoint string) error {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		ep = auditor.DefaultLocalEndpoint
+	}
+	u, err := url.Parse(ep)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid endpoint URL %q", ep)
+	}
+	probeURL := u.Scheme + "://" + u.Host + "/"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
 }
 
 func defaultRunLaunchctl(args ...string) error {
@@ -158,13 +204,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps)
 	case "inspect", "show":
 		return cmdInspect(rest, stdout, stderr, deps)
 	case "approve":
-		return cmdApprove(rest, stdout, stderr, deps)
+		return cmdApprove(rest, stdin, stdout, stderr, deps)
 	case "reject":
 		return cmdReject(rest, stdout, stderr, deps)
 	case "dev-allow":
 		return cmdDevAllow(rest, stdout, stderr, deps)
 	case "audit":
 		return cmdAudit(rest, stdout, stderr, deps)
+	case "doctor":
+		return cmdDoctor(rest, stdout, stderr, deps)
+	case "gc":
+		return cmdGC(rest, stdout, stderr, deps)
+	case "uninstall":
+		return cmdUninstall(rest, stdin, stdout, stderr, deps)
 	case "daemon":
 		return cmdDaemon(rest, stdout, stderr, deps)
 	case "hooks":
@@ -185,17 +237,20 @@ Usage:
   skillgate <command> [arguments]
 
 Commands:
-  init [--trust-current] [--auditor claude|codex|agy|none] [--fallback ...] [--model ...] [--harnesses all|csv] [--yes]
+  init [--trust-current] [--auditor claude|codex|agy|local|none] [--fallback ...] [--model ...] [--endpoint ...] [--strict] [--harnesses all|csv] [--yes]
                                                  Initialize ~/.skillgate, choose auditor/harnesses, LaunchAgent, and hooks
   install <url|owner/repo> [--skill <name>] [--target <list>] [--yes]
                                                  Stage, audit, and safely install a skill
-  status                                         Show daemon health, roots, and DB counts
+  status                                         Show daemon health, roots, policy, and DB counts
+  doctor                                         Diagnose config, daemon, hooks, binary paths, and auditor CLIs
   list [--all]                                   List quarantined (or all) artifacts
   inspect <id> [--full-audit]                    Inspect static findings, LLM summary, and diff
-  approve <id> [--force]                         Approve and restore a quarantined item (Touch ID)
+  approve <id> [--force] [--yes]                 Approve and restore a quarantined item (Touch ID)
   reject <id> [--delete]                         Reject and block a quarantined item's hash
   dev-allow <project-path> [--remove]            Exempt a project from chmod 000 locking (Touch ID)
   audit <path> [--static-only]                   Audit a directory (exit 0=CLEAN, 10=REVIEW, 20=BLOCKED)
+  gc [--days N] [--dry-run]                      Prune old audit logs, resolved quarantine items, and orphan dirs
+  uninstall [--purge] [--yes]                    Cleanly stop daemon, remove LaunchAgent and hooks (Touch ID)
   daemon run|start|stop|restart|logs|status      Manage the background FSEvents daemon (stop: Touch ID)
   hooks install|uninstall|status                 Manage harness hooks (uninstall: Touch ID)
   hook <harness>                                 Evaluate a PreToolUse/SessionStart hook JSON payload
@@ -271,10 +326,12 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	trustCurrent := fs.Bool("trust-current", false, "record hashes of existing skills/plugins as baseline")
-	auditorFlag := fs.String("auditor", "", "primary Stage 2 LLM auditor backend (claude, codex, agy, none)")
-	fallbackFlag := fs.String("fallback", "", "fallback Stage 2 LLM auditor backend (claude, codex, agy, none)")
+	trustCurrent := fs.Bool("trust-current", false, "scan existing skills/plugins with Stage 1 and baseline non-BLOCKED hashes")
+	auditorFlag := fs.String("auditor", "", "primary Stage 2 LLM auditor backend (claude, codex, agy, local, none)")
+	fallbackFlag := fs.String("fallback", "", "fallback Stage 2 LLM auditor backend (claude, codex, agy, local, none)")
 	modelFlag := fs.String("model", "", "model override for primary auditor (empty uses CLI default)")
+	endpointFlag := fs.String("endpoint", "", "OpenAI-compatible endpoint URL for local/ollama auditor")
+	strictFlag := fs.Bool("strict", false, "strict mode: require Touch ID approval even for CLEAN unseen skills")
 	harnessesFlag := fs.String("harnesses", "", "harnesses to install hooks for: all or comma-separated (claude,codex,cursor,gemini,agy)")
 	yesFlag := fs.Bool("yes", false, "skip interactive setup wizard and use flags/defaults")
 	nonInteractiveFlag := fs.Bool("non-interactive", false, "skip interactive setup wizard and use flags/defaults")
@@ -283,6 +340,7 @@ func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliD
 		"auditor":   true,
 		"fallback":  true,
 		"model":     true,
+		"endpoint":  true,
 		"harnesses": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
@@ -355,6 +413,16 @@ func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliD
 		configDirty = true
 	}
 
+	if setFlags["endpoint"] {
+		cfg.AuditorEndpoint = strings.TrimSpace(*endpointFlag)
+		configDirty = true
+	}
+
+	if setFlags["strict"] {
+		cfg.StrictMode = *strictFlag
+		configDirty = true
+	}
+
 	if setFlags["harnesses"] {
 		selectedHooks, err := parseHarnessSelection(*harnessesFlag, homeDir, cfg.HarnessHookPaths)
 		if err != nil {
@@ -405,12 +473,21 @@ func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliD
 	defer st.Close()
 
 	if *trustCurrent {
-		count, err := eng.InitBaseline(context.Background())
+		rep, err := eng.InitBaselineWithReport(context.Background())
 		if err != nil {
 			fmt.Fprintf(stderr, "skillgate init: baseline failed: %v\n", err)
 			return exitErr
 		}
-		fmt.Fprintf(stdout, "Baselined %d unique artifact hash(es).\n", count)
+		fmt.Fprintf(stdout, "Baselined %d unique artifact hash(es).\n", rep.Trusted)
+		if len(rep.SkippedBlocked) > 0 {
+			fmt.Fprintf(stderr, "WARNING: Skipped %d BLOCKED artifact(s) during baseline (NOT trusted):\n", len(rep.SkippedBlocked))
+			for _, f := range rep.SkippedBlocked {
+				fmt.Fprintf(stderr, "  - %s: %s\n", f.Path, f.Reason)
+			}
+		}
+		if len(rep.WarnedReview) > 0 {
+			fmt.Fprintf(stdout, "Note: %d baselined artifact(s) contain scripts/hooks or other REVIEW-level traits (run 'skillgate audit <path>' to review).\n", len(rep.WarnedReview))
+		}
 	}
 
 	plistPath := filepath.Join(homeDir, "Library", "LaunchAgents", watcher.LaunchAgentLabel+".plist")
@@ -426,6 +503,9 @@ func cmdInit(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliD
 	}
 	fmt.Fprintf(stdout, "Initialized SkillGate in %s\n", cfg.StateDir)
 	fmt.Fprintf(stdout, "Auditor: %s (model=%s, fallback=%s)\n", cfg.AuditorBackend, modelLabel, cfg.AuditorFallback)
+	if cfg.StrictMode {
+		fmt.Fprintln(stdout, "Mode:    strict (all new unseen skills require Touch ID approval)")
+	}
 	fmt.Fprintf(stdout, "LaunchAgent installed: %s\n", plistPath)
 	if len(modified) > 0 {
 		fmt.Fprintf(stdout, "Hooks updated: %s\n", strings.Join(modified, ", "))
@@ -477,10 +557,12 @@ func normalizeAuditorBackend(raw string) (string, error) {
 		return "codex", nil
 	case "3", "agy", "antigravity":
 		return "agy", nil
-	case "4", "none", "":
+	case "4", "local", "ollama":
+		return "local", nil
+	case "5", "none", "":
 		return "none", nil
 	default:
-		return "", fmt.Errorf("invalid auditor backend %q (expected claude, codex, agy, or none)", raw)
+		return "", fmt.Errorf("invalid auditor backend %q (expected claude, codex, agy, local, or none)", raw)
 	}
 }
 
@@ -561,7 +643,8 @@ func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, 
 		}
 		fmt.Fprintf(stdout, "  %d) %-6s [%s]\n", i+1, name, status)
 	}
-	fmt.Fprintln(stdout, "  4) none   (static scan only; new skills held for manual review)")
+	fmt.Fprintln(stdout, "  4) local  (Ollama / OpenAI-compatible HTTP endpoint, no cloud egress)")
+	fmt.Fprintln(stdout, "  5) none   (static scan only; new skills held for manual review)")
 
 	prevBackend := cfg.AuditorBackend
 	ans, err := promptLine(reader, stdout, fmt.Sprintf("Primary auditor [%s]: ", defaultPrimary))
@@ -581,9 +664,25 @@ func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, 
 		adjustAuditorModelOnSwitch(cfg, prevBackend)
 	}
 
+	if cfg.AuditorBackend == "local" && !setFlags["endpoint"] {
+		defaultEP := cfg.AuditorEndpoint
+		if defaultEP == "" {
+			defaultEP = auditor.DefaultLocalEndpoint
+		}
+		ans, err := promptLine(reader, stdout, fmt.Sprintf("Local OpenAI-compatible endpoint [%s]: ", defaultEP))
+		if err != nil {
+			return err
+		}
+		if ans == "" {
+			cfg.AuditorEndpoint = defaultEP
+		} else {
+			cfg.AuditorEndpoint = ans
+		}
+	}
+
 	if !setFlags["fallback"] {
 		defaultFallback := cfg.AuditorFallback
-		if defaultFallback == cfg.AuditorBackend || (defaultFallback != "none" && !installed[defaultFallback]) {
+		if defaultFallback == cfg.AuditorBackend || (defaultFallback != "none" && defaultFallback != "local" && !installed[defaultFallback]) {
 			defaultFallback = "none"
 			for _, cand := range []string{"claude", "agy", "codex"} {
 				if cand != cfg.AuditorBackend && installed[cand] {
@@ -592,7 +691,7 @@ func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, 
 				}
 			}
 		}
-		ans, err := promptLine(reader, stdout, fmt.Sprintf("Fallback auditor (claude/codex/agy/none) [%s]: ", defaultFallback))
+		ans, err := promptLine(reader, stdout, fmt.Sprintf("Fallback auditor (claude/codex/agy/local/none) [%s]: ", defaultFallback))
 		if err != nil {
 			return err
 		}
@@ -607,11 +706,15 @@ func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, 
 		}
 	}
 
-	if !setFlags["model"] && (cfg.AuditorBackend == "claude" || cfg.AuditorBackend == "agy") {
+	if !setFlags["model"] && (cfg.AuditorBackend == "claude" || cfg.AuditorBackend == "agy" || cfg.AuditorBackend == "local") {
 		defaultModel := cfg.AuditorModel
 		label := defaultModel
 		if label == "" {
-			label = "default"
+			if cfg.AuditorBackend == "local" {
+				label = auditor.DefaultLocalModel
+			} else {
+				label = "default"
+			}
 		}
 		ans, err := promptLine(reader, stdout, fmt.Sprintf("Model override for %s ('-' for CLI default) [%s]: ", cfg.AuditorBackend, label))
 		if err != nil {
@@ -634,6 +737,23 @@ func runInteractiveInitSetup(stdin io.Reader, stdout io.Writer, homeDir string, 
 			return err
 		}
 		cfg.HarnessHookPaths = selected
+	}
+
+	if !setFlags["strict"] {
+		defaultStrict := "y/N"
+		if cfg.StrictMode {
+			defaultStrict = "Y/n"
+		}
+		ans, err := promptLine(reader, stdout, fmt.Sprintf("Enable strict mode (require Touch ID even for CLEAN skills)? [%s]: ", defaultStrict))
+		if err != nil {
+			return err
+		}
+		lower := strings.ToLower(ans)
+		if lower == "y" || lower == "yes" {
+			cfg.StrictMode = true
+		} else if lower == "n" || lower == "no" {
+			cfg.StrictMode = false
+		}
 	}
 	return nil
 }
@@ -731,6 +851,11 @@ func cmdStatus(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	fmt.Fprintf(stdout, "Pending: %d\n", pending)
 	fmt.Fprintf(stdout, "Auditor: %s (model=%s, fallback=%s, timeout=%ds)\n",
 		cfg.AuditorBackend, cfg.AuditorModel, cfg.AuditorFallback, cfg.AuditorTimeoutSec)
+	if cfg.AuditorEndpoint != "" {
+		fmt.Fprintf(stdout, "Endpoint: %s\n", cfg.AuditorEndpoint)
+	}
+	fmt.Fprintf(stdout, "Policy:  strict=%t, auto_sync=%s, disable_force_blocked=%t, retention=%dd\n",
+		cfg.StrictMode, cfg.AutoSyncMode, cfg.DisableForceApproveBlocked, cfg.RetentionDays)
 	fmt.Fprintf(stdout, "Watched Global Dirs (%d):\n", len(cfg.GlobalSkillDirs))
 	for _, d := range cfg.GlobalSkillDirs {
 		fmt.Fprintf(stdout, "  - %s\n", d)
@@ -942,15 +1067,16 @@ func cmdInspect(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	return exitOK
 }
 
-func cmdApprove(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+func cmdApprove(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	force := fs.Bool("force", false, "force-approve a BLOCKED artifact (still requires Touch ID)")
+	yes := fs.Bool("yes", false, "skip interactive typed-ID confirmation before Touch ID on --force")
 	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
 		return exitUsage
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "Usage: skillgate approve <id> [--force]")
+		fmt.Fprintln(stderr, "Usage: skillgate approve <id> [--force] [--yes]")
 		return exitUsage
 	}
 	id := fs.Arg(0)
@@ -979,9 +1105,27 @@ func cmdApprove(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		fmt.Fprintf(stderr, "skillgate approve: %v\n", err)
 		return exitErr
 	}
-	if item.Status == store.StatusBlocked && !*force {
-		fmt.Fprintf(stderr, "skillgate approve: %s (%s) is BLOCKED; pass --force to approve\n", item.ID, item.Name)
-		return exitErr
+	if item.Status == store.StatusBlocked {
+		if cfg.DisableForceApproveBlocked {
+			fmt.Fprintf(stderr, "skillgate approve: %v\n", engine.ErrForceApproveDisabled)
+			return exitErr
+		}
+		if !*force {
+			fmt.Fprintf(stderr, "skillgate approve: %s (%s) is BLOCKED; pass --force to approve\n", item.ID, item.Name)
+			return exitErr
+		}
+		if !*yes && deps.isInteractive != nil && deps.isInteractive(stdin) {
+			reader := bufio.NewReader(stdin)
+			ans, pErr := promptLine(reader, stdout, fmt.Sprintf("WARNING: %s (%s) is BLOCKED. Type its ID (%s) to confirm force-approval: ", item.ID, item.Name, item.ID))
+			if pErr != nil {
+				fmt.Fprintf(stderr, "skillgate approve: %v\n", pErr)
+				return exitErr
+			}
+			if ans != item.ID {
+				fmt.Fprintln(stderr, "skillgate approve: confirmation mismatch; aborted")
+				return exitErr
+			}
+		}
 	}
 
 	if err := eng.Approve(id, *force); err != nil {
