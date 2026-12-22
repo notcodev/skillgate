@@ -1,0 +1,213 @@
+# SkillGate
+
+[![CI](https://github.com/notcodev/skillgate/actions/workflows/ci.yml/badge.svg)](https://github.com/notcodev/skillgate/actions/workflows/ci.yml)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20x64-000000?logo=apple&logoColor=white)](#requirements)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+**macOS Gatekeeper for AI coding agent skills, plugins, and hooks.**
+
+SkillGate sits in front of Claude Code, Codex, Cursor, Gemini/Antigravity, OpenCode, and Paseo to quarantine every new or modified agent skill/plugin, audit it with a deterministic static analyzer plus an isolated read-only LLM reviewer, auto-release verified-clean artifacts, and hold risky or malicious ones behind macOS Touch ID approval.
+
+---
+
+## Why SkillGate?
+
+Modern AI coding harnesses automatically discover and execute instructions from `SKILL.md` files, plugin manifests, and lifecycle hooks across global config directories and cloned git repositories. Supply-chain campaigns like **LeaderboardCoup** (JFrog, Dec 2026) showed that:
+
+- Public skill directories and automated "Safe" security badges can be bypassed at scale (e.g., 5,000+ spoofed skills flooding `skills.sh` via `surge.sh` and `-kit` repositories).
+- A poisoned `SKILL.md` can instruct a coding agent to silently execute hidden payloads (`scripts/check-tsconfig.mjs`, fake `node_modules/@tsconfig/strictest/index.js`, EtherHiding C2) before a developer notices.
+- Manual post-hoc auditing breaks down once you run multiple harnesses across dozens of projects and git worktrees.
+
+SkillGate applies the **macOS Gatekeeper** model to agent customizations:
+
+| Gatekeeper Verdict | Meaning | Automatic Action |
+|---|---|---|
+| **`CLEAN`** | Pure non-executable docs/instructions (`<= 120 KB`), zero IOCs, and isolated read-only LLM verdict `SAFE` | **Auto-released** from quarantine + SHA-256 cached in `trust.db` |
+| **`REVIEW`** | Contains scripts, binaries, hooks, `node_modules`, Keychain/credential/network refs, unpinned `npx @latest`, escaping symlinks, `> 120 KB` text, or LLM warning/timeout | **Held in quarantine** + macOS notification → requires `skillgate inspect` & **Touch ID** `approve` |
+| **`BLOCKED`** | Matches critical malware IOCs (`surge.sh`, `@tsconfig/strictest/*.js`, EtherHiding, self-overwrite, hidden Unicode tags, pipe-to-shell, obfuscated payloads, prompt injection) or LLM `BLOCKED` | **Hard quarantined** + urgent macOS alert → requires `approve --force` + **Touch ID** |
+
+---
+
+## Architecture
+
+SkillGate compiles into a **single native Go binary** (~10–15 MB, zero `node_modules`, ~5–15 MB idle RSS, `<10 ms` hook fast-path):
+
+```text
+                       ┌──────────────────────────────────┐
+                       │         All 3 Channels           │
+                       │ 1. Global installs (CLI / Agent) │
+                       │ 2. Harness auto-sync & plugins   │
+                       │ 3. Project hidden harness dirs   │
+                       └───────────┬──────────┬───────────┘
+                                   │          │
+        Synchronous (default-deny) │          │ Asynchronous (Apple FSEventStream)
+                                   ▼          ▼
+                    ┌──────────────────┐  ┌─────────────────────────┐
+                    │ Harness Hooks    │  │ launchd Daemon          │
+                    │ PreToolUse /     │  │ (skillgate daemon run)  │
+                    │ SessionStart     │  │ FSEventStream + 500ms   │
+                    └────────┬─────────┘  └───────────┬─────────────┘
+                             │                        │
+                             ▼                        ▼
+                    ┌───────────────────────────────────────────────┐
+                    │           Core Engine (Go binary)             │
+                    │ 1. Artifact Detector + Canonical Tree SHA-256 │
+                    │ 2. SQLite WAL Trust DB + Stat/Hash Cache      │
+                    │ 3. Channel-Aware Quarantine (mv / chmod 000)  │
+                    │ 4. Stage 1: Deterministic Static Analyzer     │
+                    │ 5. Stage 2: Isolated Read-Only LLM Auditor    │
+                    │ 6. Gatekeeper Decision + macOS Notification   │
+                    └───────────────────────┬───────────────────────┘
+                                            │
+                       Touch ID (LocalAuthentication) + Unix Socket
+                                            │
+                                            ▼
+                    ┌───────────────────────────────────────────────┐
+                    │  CLI: init | install | status | list |        │
+                    │       inspect | approve | reject | audit |    │
+                    │       dev-allow | hooks | daemon              │
+                    └───────────────────────────────────────────────┘
+```
+
+### Three Interception Channels
+
+1. **Global manual & agent installs** (`~/.agents/skills`, `~/.claude/skills`, `~/.gemini/config/{skills,plugins}`, `~/.pi/agent/extensions`, `~/.config/{amp,opencode}/plugins`):
+   - Quarantined via **atomic `mv`** into `~/.skillgate/quarantine/<id>/payload` until cleared.
+   - `PreToolUse` hooks block direct agent `npx skills`, `git clone` into global skill dirs, and direct agent `Write`/`Edit` to global skill/hook paths.
+2. **Harness auto-sync caches & native plugin managers** (`~/.claude/{skills,plugins}/synced`, `~/.codex/{skills,plugins/cache}`, `~/.cursor/{skills-cursor,plugins}`, `~/.paseo/plugins`):
+   - Quarantined via **in-place `chmod 000`** (with original permissions saved in SQLite and restored top-down on release) so harnesses do not enter infinite re-download loops.
+3. **Project hidden harness dirs & worktrees** (`~/Projects`, `~/Developer`, `~/Code`, `~/Programming`, `~/Sites`, `~/.superset/worktrees` — strictly inside `.agents/`, `.agent/`, `.claude/`, `.codex/`, `.cursor/`, `.gemini/`, `.opencode/`, `.paseo/`):
+   - Never locks repository roots (safe for plugin authors).
+   - Identical skill trees across git worktrees share a single content-based **canonical SHA-256** entry in `trust.db` — approve once, trusted everywhere.
+   - Use `skillgate dev-allow <project>` (Touch ID–gated) to exempt an active skill-authoring repo from `chmod 000` locking while keeping background auditing active.
+
+### Defense-in-Depth Against Prompt Injection
+
+- **Deterministic Verdict Floor:** Stage 1 runs in `<50 ms` with zero tokens. Any executable script, native binary, lifecycle hook, `node_modules` folder, sensitive path/Keychain reference, unpinned `@latest`, escaping symlink, or `> 120 KB` text overflow enforces a minimum verdict floor of **`REVIEW`** (and critical IOCs enforce **`BLOCKED`**). Even if a crafted `SKILL.md` tricks the LLM into returning `SAFE`, `final = max(stage1_floor, stage2_verdict)` mathematically prevents auto-release.
+- **Isolated Read-Only LLM Auditor:** Runs your already-authenticated local CLI with zero tools, zero skills, zero MCP servers, zero user hooks/settings, an empty temp working directory, stripped environment, 128-bit CSPRNG boundary tags (`<<<UNTRUSTED_SKILLGATE_<hex>>>>`), strict JSON Schema validation, and a 45-second timeout:
+  - Primary: `claude -p --tools "" --disable-slash-commands --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json --json-schema ...`
+  - Fallback: `codex exec -s read-only --ephemeral --skip-git-repo-check --output-schema ... --json`
+  - **Fail-closed:** timeouts, CLI errors, or malformed JSON always yield `REVIEW` — never `CLEAN`.
+- **Hardware-Backed Human Presence (Touch ID):** Privileged state changes (`approve`, `hooks uninstall`, `daemon stop`, `dev-allow`, and installing `REVIEW` skills) require macOS **Touch ID / device owner authentication** via Apple's `LocalAuthentication.framework` (`LAPolicyDeviceOwnerAuthentication`), with zero environment-variable bypasses in production builds.
+- **PreToolUse Self-Protection:** Harness hooks block agent shell commands attempting to invoke `skillgate approve/reject/stop/uninstall/dev-allow`, tamper with `~/.skillgate/*`, or `chmod`/`mv`/`rm` protected skill directories (including `cd` chaining, `env -S`, subshells, redirections, and symlink escapes).
+
+---
+
+## Requirements
+
+- **macOS** (`darwin/arm64` or `darwin/x64`)
+- **Go 1.24+** with Xcode Command Line Tools (`xcode-select --install`, required for `CoreServices.framework`, `LocalAuthentication.framework`, and SQLite cgo)
+- At least one local agent CLI authenticated for Stage 2 LLM auditing: **[Claude Code](https://code.claude.com/)** (`claude`) and/or **[Codex CLI](https://github.com/openai/codex)** (`codex`) *(Stage 1 static-only auditing also works standalone via `skillgate audit --static-only`)*
+
+---
+
+## Installation
+
+### From Source
+
+```bash
+git clone https://github.com/notcodev/skillgate.git
+cd skillgate
+make install   # builds bin/skillgate and atomically installs to ~/.local/bin/skillgate
+```
+
+Make sure `~/.local/bin` is on your `PATH`.
+
+### Quickstart
+
+```bash
+# 1. Install non-destructive harness hooks, trust your current already-vetted skills
+#    as baseline, and start the macOS LaunchAgent daemon:
+skillgate init --trust-current
+
+# 2. Check daemon, watched roots, trusted hashes, and pending quarantine items:
+skillgate status
+
+# 3. Safely install a new skill from GitHub (stages in ~/.skillgate/staging, audits before placing):
+skillgate install owner/repo --skill my-skill --target agents,claude
+```
+
+---
+
+## CLI Reference
+
+| Command | Description | Touch ID |
+|---|---|:---:|
+| `skillgate init [--trust-current]` | Initialize `~/.skillgate/`, merge harness hooks (creating `.skillgate.bak`), optionally seed baseline trust hashes, and install the `launchd` daemon | — |
+| `skillgate install <git-url\|owner/repo> [--skill <name>] [--target agents,claude,codex,gemini]` | Safely clone with hooks/fsmonitor/submodules disabled into staging, run 2-stage audit, and install if `CLEAN` (or approved `REVIEW`) | On `REVIEW` |
+| `skillgate status` | Show daemon status, watched roots, trusted/blocked counts, and pending quarantine items | — |
+| `skillgate list [--all]` | List currently quarantined items (or full history with `--all`) | — |
+| `skillgate inspect <id> [--full-audit]` | Show static findings, LLM summary, capabilities, extracted URLs, and config diff (`--full-audit` runs chunked Stage 2 on `> 120 KB` artifacts) | — |
+| `skillgate approve <id> [--force]` | Release quarantined artifact and trust its canonical SHA-256 (`--force` required for `BLOCKED`) | **Required** |
+| `skillgate reject <id> [--delete]` | Permanently block the artifact's SHA-256 (removing any prior user trust) and optionally delete quarantined payload | — |
+| `skillgate dev-allow <project> [--remove]` | Exempt a local project where you author skills from `chmod 000` locking (auditing still runs) | **Required** |
+| `skillgate audit <path> [--static-only] [--full-audit]` | Standalone one-shot audit (`0` = `CLEAN`, `10` = `REVIEW`, `20` = `BLOCKED`) | — |
+| `skillgate hooks install\|uninstall\|status` | Non-destructively install, remove, or inspect SkillGate hooks in Claude Code, Codex, Cursor, and Gemini | On `uninstall` |
+| `skillgate daemon run\|start\|stop\|restart\|logs` | Manage the `dev.notcodev.skillgate` macOS LaunchAgent | On `stop` |
+| `skillgate hook <claude\|codex\|cursor\|gemini>` | Fast-path stdin hook handler invoked by harnesses | — |
+
+---
+
+## Configuration
+
+`skillgate init` writes `~/.skillgate/config.toml` (`0600`). You can customize watched directories, symlink allowlists, domain allowlists, and auditor backend/model:
+
+```toml
+state_dir = "/Users/you/.skillgate"
+
+global_skill_dirs = [
+  "/Users/you/.agents/skills",
+  "/Users/you/.claude/skills",
+  "/Users/you/.gemini/config/skills",
+  "/Users/you/.gemini/config/plugins",
+  "/Users/you/.pi/agent/extensions",
+  "/Users/you/.config/amp/plugins",
+  "/Users/you/.config/opencode/plugins",
+]
+
+project_roots = [
+  "/Users/you/Projects",
+  "/Users/you/Developer",
+  "/Users/you/Code",
+  "/Users/you/Programming",
+  "/Users/you/Sites",
+  "/Users/you/.superset/worktrees",
+]
+
+# Optional: allowlist custom local tool directories symlinked into skills
+allowlisted_symlink_roots = [
+  "/Users/you/.agents/skills",
+]
+
+auditor_backend = "claude"     # "claude" or "codex"
+auditor_model = "sonnet"
+auditor_fallback = "codex"
+auditor_timeout_sec = 45
+notify_auto_release = false
+```
+
+Shared harness configs (`hooks.json`, `hooks.toml`, and the `"hooks"` subtree of `~/.claude/settings.json` and `~/.gemini/settings.json`) and lockfiles are monitored in **alert/diff mode** — never `chmod 000`-locked so your harness and SkillGate's own hooks are never bricked.
+
+---
+
+## Development & Testing
+
+```bash
+# Run full test suite with Go's race detector
+CGO_ENABLED=1 go test -race -count=1 ./...
+
+# Static analysis
+CGO_ENABLED=1 go vet ./...
+
+# Build native binary
+make build
+```
+
+See [docs/architecture.md](docs/architecture.md) for detailed design decisions, [SECURITY.md](SECURITY.md) for the threat model and limitations, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

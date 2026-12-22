@@ -1,0 +1,1124 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/notcodev/skillgate/internal/artifact"
+	"github.com/notcodev/skillgate/internal/auditor"
+	"github.com/notcodev/skillgate/internal/auth"
+	"github.com/notcodev/skillgate/internal/config"
+	"github.com/notcodev/skillgate/internal/engine"
+	"github.com/notcodev/skillgate/internal/hooks"
+	"github.com/notcodev/skillgate/internal/installer"
+	"github.com/notcodev/skillgate/internal/ipc"
+	"github.com/notcodev/skillgate/internal/notify"
+	"github.com/notcodev/skillgate/internal/quarantine"
+	"github.com/notcodev/skillgate/internal/scanner"
+	"github.com/notcodev/skillgate/internal/store"
+	"github.com/notcodev/skillgate/internal/watcher"
+)
+
+const (
+	appVersion = "0.1.0"
+
+	exitOK      = 0
+	exitErr     = 1
+	exitUsage   = 2
+	exitReview  = 10
+	exitBlocked = 20
+
+	maxHookStdinBytes   = 4 << 20
+	ipcSuppressTimeout = 500 * time.Millisecond
+	ipcStatusTimeout   = 2 * time.Second
+	watcherSuppressTTL = 2 * time.Second
+	daemonLogTailLines = 100
+)
+
+type cliDeps struct {
+	homeDir            func() (string, error)
+	binPath            func() (string, error)
+	newAuth            func() auth.Authenticator
+	newAuditor         func(cfg config.Config) *auditor.Auditor
+	newNotifier        func() notify.Notifier
+	installLaunchAgent func(plistPath, binPath, logPath string) error
+	runLaunchctl       func(args ...string) error
+	runDaemon          func(ctx context.Context, cfg config.Config, eng *engine.Engine, suppress *watcher.SuppressSet) error
+	installHooks       func(cfg config.Config, binPath string) ([]string, error)
+	uninstallHooks     func(cfg config.Config) ([]string, error)
+	statusHooks        func(cfg config.Config) ([]hooks.HarnessHookStatus, error)
+	ipcCall            func(sockPath string, req ipc.Request, timeout time.Duration) (ipc.Response, error)
+	isInteractive      func(r any) bool
+}
+
+func defaultDeps() cliDeps {
+	return cliDeps{
+		homeDir:            os.UserHomeDir,
+		binPath:            os.Executable,
+		newAuth:            auth.NewSystemAuthenticator,
+		newAuditor:         buildAuditor,
+		newNotifier:        notify.NewMacNotifier,
+		installLaunchAgent: watcher.InstallLaunchAgent,
+		runLaunchctl:       defaultRunLaunchctl,
+		runDaemon:          watcher.RunDaemon,
+		installHooks:       hooks.InstallAll,
+		uninstallHooks:     hooks.UninstallAll,
+		statusHooks:        hooks.StatusAll,
+		ipcCall:            ipc.Call,
+		isInteractive: func(r any) bool {
+			f, ok := r.(*os.File)
+			if !ok {
+				return false
+			}
+			info, err := f.Stat()
+			return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+		},
+	}
+}
+
+func buildAuditor(cfg config.Config) *auditor.Auditor {
+	primary := makeRunner(cfg.AuditorBackend, cfg.AuditorModel)
+	fallback := makeRunner(cfg.AuditorFallback, cfg.AuditorModel)
+	timeout := time.Duration(cfg.AuditorTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	return auditor.New(primary, fallback, timeout)
+}
+
+func makeRunner(backend, model string) auditor.Runner {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "claude":
+		return auditor.NewClaudeRunner("", model)
+	case "codex":
+		return auditor.NewCodexRunner("")
+	default:
+		return nil
+	}
+}
+
+func defaultRunLaunchctl(args ...string) error {
+	cmd := exec.Command("launchctl", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("launchctl %v: %w: %s", args, err, msg)
+		}
+		return fmt.Errorf("launchctl %v: %w", args, err)
+	}
+	return nil
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultDeps()))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) == 0 {
+		printUsage(stdout)
+		return exitOK
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	switch cmd {
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return exitOK
+	case "-v", "--version", "version":
+		fmt.Fprintf(stdout, "skillgate %s\n", appVersion)
+		return exitOK
+	case "init":
+		return cmdInit(rest, stdout, stderr, deps)
+	case "install":
+		return cmdInstall(rest, stdin, stdout, stderr, deps)
+	case "status":
+		return cmdStatus(rest, stdout, stderr, deps)
+	case "list", "ls":
+		return cmdList(rest, stdout, stderr, deps)
+	case "inspect", "show":
+		return cmdInspect(rest, stdout, stderr, deps)
+	case "approve":
+		return cmdApprove(rest, stdout, stderr, deps)
+	case "reject":
+		return cmdReject(rest, stdout, stderr, deps)
+	case "dev-allow":
+		return cmdDevAllow(rest, stdout, stderr, deps)
+	case "audit":
+		return cmdAudit(rest, stdout, stderr, deps)
+	case "daemon":
+		return cmdDaemon(rest, stdout, stderr, deps)
+	case "hooks":
+		return cmdHooks(rest, stdout, stderr, deps)
+	case "hook":
+		return cmdHook(rest, stdin, stdout, stderr, deps)
+	default:
+		fmt.Fprintf(stderr, "skillgate: unknown command %q\n\n", cmd)
+		printUsage(stderr)
+		return exitUsage
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `skillgate - macOS Gatekeeper-style quarantine & audit for AI agent skills
+
+Usage:
+  skillgate <command> [arguments]
+
+Commands:
+  init [--trust-current]                         Initialize ~/.skillgate, LaunchAgent, and hooks
+  install <url|owner/repo> [--skill <name>] [--target <list>] [--yes]
+                                                 Stage, audit, and safely install a skill
+  status                                         Show daemon health, roots, and DB counts
+  list [--all]                                   List quarantined (or all) artifacts
+  inspect <id> [--full-audit]                    Inspect static findings, LLM summary, and diff
+  approve <id> [--force]                         Approve and restore a quarantined item (Touch ID)
+  reject <id> [--delete]                         Reject and block a quarantined item's hash
+  dev-allow <project-path> [--remove]            Exempt a project from chmod 000 locking (Touch ID)
+  audit <path> [--static-only]                   Audit a directory (exit 0=CLEAN, 10=REVIEW, 20=BLOCKED)
+  daemon run|start|stop|restart|logs|status      Manage the background FSEvents daemon (stop: Touch ID)
+  hooks install|uninstall|status                 Manage harness hooks (uninstall: Touch ID)
+  hook <harness>                                 Evaluate a PreToolUse/SessionStart hook JSON payload
+  version                                        Print version information
+  help                                           Show this help message
+`)
+}
+
+func loadConfigAndPaths(deps cliDeps) (homeDir, cfgPath string, cfg config.Config, err error) {
+	homeDir, err = deps.homeDir()
+	if err != nil {
+		return "", "", config.Config{}, fmt.Errorf("resolve home directory: %w", err)
+	}
+	cfg = config.DefaultConfig(homeDir)
+	cfgPath = filepath.Join(cfg.StateDir, "config.toml")
+	if _, statErr := os.Stat(cfgPath); statErr == nil {
+		loaded, loadErr := config.Load(cfgPath)
+		if loadErr != nil {
+			return "", "", config.Config{}, loadErr
+		}
+		cfg = loaded
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", "", config.Config{}, fmt.Errorf("stat config %s: %w", cfgPath, statErr)
+	}
+	return homeDir, cfgPath, cfg, nil
+}
+
+func openEngine(cfg config.Config, deps cliDeps, supFn quarantine.SuppressFunc) (*store.Store, *engine.Engine, error) {
+	dbPath := filepath.Join(cfg.StateDir, "trust.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	qm := quarantine.NewManager(filepath.Join(cfg.StateDir, "quarantine"), st, supFn)
+	var not notify.Notifier
+	if deps.newNotifier != nil {
+		not = deps.newNotifier()
+	}
+	var au auth.Authenticator
+	if deps.newAuth != nil {
+		au = deps.newAuth()
+	}
+	var aud *auditor.Auditor
+	if deps.newAuditor != nil {
+		aud = deps.newAuditor(cfg)
+	}
+	eng := engine.New(cfg, st, aud, qm, not, au)
+	return st, eng, nil
+}
+
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return append(flags, positional...)
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	trustCurrent := fs.Bool("trust-current", false, "record hashes of existing skills/plugins as baseline")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+
+	homeDir, cfgPath, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+		return exitErr
+	}
+
+	for _, dir := range []string{
+		cfg.StateDir,
+		filepath.Join(cfg.StateDir, "quarantine"),
+		filepath.Join(cfg.StateDir, "staging"),
+		filepath.Join(cfg.StateDir, "logs"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fmt.Fprintf(stderr, "skillgate init: create %s: %v\n", dir, err)
+			return exitErr
+		}
+	}
+
+	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+			return exitErr
+		}
+	}
+
+	binPath, err := deps.binPath()
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate init: resolve binary path: %v\n", err)
+		return exitErr
+	}
+
+	modified, err := deps.installHooks(cfg, binPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate init: install hooks: %v\n", err)
+		return exitErr
+	}
+	syncHookConfigState(cfg, modified, deps)
+
+	st, eng, err := openEngine(cfg, deps, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate init: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	if *trustCurrent {
+		count, err := eng.InitBaseline(context.Background())
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate init: baseline failed: %v\n", err)
+			return exitErr
+		}
+		fmt.Fprintf(stdout, "Baselined %d unique artifact hash(es).\n", count)
+	}
+
+	plistPath := filepath.Join(homeDir, "Library", "LaunchAgents", watcher.LaunchAgentLabel+".plist")
+	logPath := filepath.Join(cfg.StateDir, "logs", "daemon.log")
+	if err := deps.installLaunchAgent(plistPath, binPath, logPath); err != nil {
+		fmt.Fprintf(stderr, "skillgate init: install LaunchAgent: %v\n", err)
+		return exitErr
+	}
+
+	fmt.Fprintf(stdout, "Initialized SkillGate in %s\n", cfg.StateDir)
+	fmt.Fprintf(stdout, "LaunchAgent installed: %s\n", plistPath)
+	if len(modified) > 0 {
+		fmt.Fprintf(stdout, "Hooks updated: %s\n", strings.Join(modified, ", "))
+	}
+	return exitOK
+}
+
+func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	skillName := fs.String("skill", "", "skill name within repository")
+	target := fs.String("target", "agents", "comma-separated target harnesses (agents,claude,codex,gemini)")
+	yes := fs.Bool("yes", false, "skip interactive y/N prompt before Touch ID on REVIEW")
+	reordered := reorderFlags(args, map[string]bool{"skill": true, "target": true})
+	if err := fs.Parse(reordered); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate install <git-url|owner/repo> [--skill <name>] [--target claude,codex,agents,gemini] [--yes]")
+		return exitUsage
+	}
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate install: %v\n", err)
+		return exitErr
+	}
+	st, eng, err := openEngine(cfg, deps, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate install: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	targets := strings.Split(*target, ",")
+	interactive := !*yes && deps.isInteractive != nil && deps.isInteractive(stdin)
+	au := deps.newAuth()
+
+	opts := installer.InstallOptions{
+		Source:      fs.Arg(0),
+		SkillName:   *skillName,
+		Targets:     targets,
+		Interactive: interactive,
+	}
+	if err := installer.Install(context.Background(), opts, cfg, eng, au); err != nil {
+		fmt.Fprintf(stderr, "skillgate install: %v\n", err)
+		return exitErr
+	}
+	fmt.Fprintf(stdout, "Installed skill from %s into [%s].\n", opts.Source, strings.Join(targets, ","))
+	return exitOK
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+
+	_, cfgPath, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate status: %v\n", err)
+		return exitErr
+	}
+
+	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
+	daemonState := "stopped"
+	var trusted, blocked, pending int
+	if resp, err := deps.ipcCall(sockPath, ipc.Request{Op: ipc.OpStatus}, ipcStatusTimeout); err == nil && resp.OK {
+		daemonState = "running"
+		trusted = resp.Trusted
+		pending = resp.Pending
+	}
+
+	dbPath := filepath.Join(cfg.StateDir, "trust.db")
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		if st, err := store.Open(dbPath); err == nil {
+			if t, b, p, sErr := st.Stats(); sErr == nil {
+				trusted, blocked, pending = t, b, p
+			}
+			_ = st.Close()
+		}
+	}
+
+	fmt.Fprintf(stdout, "Daemon:  %s\n", daemonState)
+	fmt.Fprintf(stdout, "Config:  %s\n", cfgPath)
+	fmt.Fprintf(stdout, "Trusted: %d\n", trusted)
+	fmt.Fprintf(stdout, "Blocked: %d\n", blocked)
+	fmt.Fprintf(stdout, "Pending: %d\n", pending)
+	fmt.Fprintf(stdout, "Auditor: %s (model=%s, fallback=%s, timeout=%ds)\n",
+		cfg.AuditorBackend, cfg.AuditorModel, cfg.AuditorFallback, cfg.AuditorTimeoutSec)
+	fmt.Fprintf(stdout, "Watched Global Dirs (%d):\n", len(cfg.GlobalSkillDirs))
+	for _, d := range cfg.GlobalSkillDirs {
+		fmt.Fprintf(stdout, "  - %s\n", d)
+	}
+	fmt.Fprintf(stdout, "Watched Auto-Sync Dirs (%d):\n", len(cfg.AutoSyncDirs))
+	for _, d := range cfg.AutoSyncDirs {
+		fmt.Fprintf(stdout, "  - %s\n", d)
+	}
+	fmt.Fprintf(stdout, "Watched Project Roots (%d):\n", len(cfg.ProjectRoots))
+	for _, d := range cfg.ProjectRoots {
+		fmt.Fprintf(stdout, "  - %s\n", d)
+	}
+	if len(cfg.DevAllowedProjects) > 0 {
+		fmt.Fprintf(stdout, "Dev-Allowed Projects (%d):\n", len(cfg.DevAllowedProjects))
+		for _, d := range cfg.DevAllowedProjects {
+			fmt.Fprintf(stdout, "  - %s\n", d)
+		}
+	}
+	return exitOK
+}
+
+func cmdList(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	all := fs.Bool("all", false, "include approved and rejected items")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate list: %v\n", err)
+		return exitErr
+	}
+
+	st, err := store.Open(filepath.Join(cfg.StateDir, "trust.db"))
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate list: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	items, err := st.ListQuarantine(*all)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate list: %v\n", err)
+		return exitErr
+	}
+	if len(items) == 0 {
+		if *all {
+			fmt.Fprintln(stdout, "No quarantine items found.")
+		} else {
+			fmt.Fprintln(stdout, "No quarantined items pending.")
+		}
+		return exitOK
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tVERDICT\tNAME\tCHANNEL\tREASON\tAGE")
+	now := time.Now()
+	for _, it := range items {
+		verdict := strings.ToUpper(string(it.Status))
+		reason := summarizeReason(it)
+		age := formatAge(now.Sub(time.Unix(it.CreatedAt, 0)))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", it.ID, verdict, it.Name, it.Channel, reason, age)
+	}
+	_ = tw.Flush()
+	return exitOK
+}
+
+func summarizeReason(it store.QuarantineItem) string {
+	if it.StaticFindingsJSON != "" {
+		var sr scanner.ScanResult
+		if err := json.Unmarshal([]byte(it.StaticFindingsJSON), &sr); err == nil && len(sr.Findings) > 0 {
+			f := sr.Findings[0]
+			if len(sr.Findings) > 1 {
+				return fmt.Sprintf("%s (+%d)", f.RuleID, len(sr.Findings)-1)
+			}
+			return f.RuleID
+		}
+	}
+	if it.LLMVerdictJSON != "" {
+		var lv auditor.LLMVerdict
+		if err := json.Unmarshal([]byte(it.LLMVerdictJSON), &lv); err == nil && lv.Summary != "" {
+			return truncate(lv.Summary, 48)
+		}
+	}
+	if it.DiffText != "" {
+		return "config diff changed"
+	}
+	return "-"
+}
+
+func truncate(s string, max int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func formatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
+func cmdInspect(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fullAudit := fs.Bool("full-audit", false, "re-run full chunked Stage 2 LLM audit")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate inspect <id> [--full-audit]")
+		return exitUsage
+	}
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate inspect: %v\n", err)
+		return exitErr
+	}
+	st, eng, err := openEngine(cfg, deps, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate inspect: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	report, err := eng.Inspect(context.Background(), fs.Arg(0), *fullAudit)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate inspect: %v\n", err)
+		return exitErr
+	}
+
+	it := report.Item
+	fmt.Fprintf(stdout, "ID:              %s\n", it.ID)
+	fmt.Fprintf(stdout, "Name:            %s\n", it.Name)
+	fmt.Fprintf(stdout, "Verdict:         %s\n", report.Verdict)
+	fmt.Fprintf(stdout, "Status:          %s\n", it.Status)
+	fmt.Fprintf(stdout, "Channel:         %s\n", it.Channel)
+	fmt.Fprintf(stdout, "Mode:            %s\n", it.Mode)
+	fmt.Fprintf(stdout, "Original Path:   %s\n", it.OriginalPath)
+	if it.QuarantinePath != "" {
+		fmt.Fprintf(stdout, "Quarantine Path: %s\n", it.QuarantinePath)
+	}
+	fmt.Fprintf(stdout, "SHA-256:         %s\n", it.SHA256)
+	fmt.Fprintf(stdout, "Created:         %s\n", time.Unix(it.CreatedAt, 0).Format(time.RFC3339))
+
+	fmt.Fprintf(stdout, "\nStatic Scan (floor=%s, text_bytes=%d, overflow=%t):\n",
+		report.Scan.Floor, report.Scan.TotalTextBytes, report.Scan.TextOverflow)
+	if len(report.Scan.Findings) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+	} else {
+		for _, f := range report.Scan.Findings {
+			if f.Snippet != "" {
+				fmt.Fprintf(stdout, "  - [%s] %s (%s): %s | %s\n", f.Severity, f.RuleID, f.Path, f.Message, f.Snippet)
+			} else {
+				fmt.Fprintf(stdout, "  - [%s] %s (%s): %s\n", f.Severity, f.RuleID, f.Path, f.Message)
+			}
+		}
+	}
+
+	if len(report.Scan.ScriptFiles) > 0 {
+		fmt.Fprintf(stdout, "\nScript Files:\n")
+		for _, sf := range report.Scan.ScriptFiles {
+			fmt.Fprintf(stdout, "  - %s\n", sf)
+		}
+	}
+	if len(report.Scan.ExtractedURLs) > 0 {
+		fmt.Fprintf(stdout, "\nExtracted URLs:\n")
+		for _, u := range report.Scan.ExtractedURLs {
+			fmt.Fprintf(stdout, "  - %s\n", u)
+		}
+	}
+
+	fmt.Fprintf(stdout, "\nLLM Audit (verdict=%s):\n", report.LLM.Verdict)
+	if report.LLM.Summary != "" {
+		fmt.Fprintf(stdout, "  Summary: %s\n", report.LLM.Summary)
+	}
+	if len(report.LLM.Capabilities) > 0 {
+		fmt.Fprintf(stdout, "  Capabilities: %s\n", strings.Join(report.LLM.Capabilities, ", "))
+	}
+	if len(report.LLM.Concerns) > 0 {
+		fmt.Fprintf(stdout, "  Concerns:\n")
+		for _, c := range report.LLM.Concerns {
+			fmt.Fprintf(stdout, "    - %s\n", c)
+		}
+	}
+	if report.LLM.RawError != "" {
+		fmt.Fprintf(stdout, "  Raw Error: %s\n", report.LLM.RawError)
+	}
+
+	if report.DiffText != "" {
+		fmt.Fprintf(stdout, "\nDiff:\n%s\n", report.DiffText)
+	}
+	return exitOK
+}
+
+func cmdApprove(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	force := fs.Bool("force", false, "force-approve a BLOCKED artifact (still requires Touch ID)")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate approve <id> [--force]")
+		return exitUsage
+	}
+	id := fs.Arg(0)
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate approve: %v\n", err)
+		return exitErr
+	}
+	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
+	var supFn quarantine.SuppressFunc
+	if deps.ipcCall != nil {
+		supFn = func(p string) {
+			_, _ = deps.ipcCall(sockPath, ipc.Request{Op: ipc.OpSuppress, Path: p}, ipcSuppressTimeout)
+		}
+	}
+	st, eng, err := openEngine(cfg, deps, supFn)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate approve: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	item, err := st.GetQuarantine(id)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate approve: %v\n", err)
+		return exitErr
+	}
+	if item.Status == store.StatusBlocked && !*force {
+		fmt.Fprintf(stderr, "skillgate approve: %s (%s) is BLOCKED; pass --force to approve\n", item.ID, item.Name)
+		return exitErr
+	}
+
+	if err := eng.Approve(id, *force); err != nil {
+		fmt.Fprintf(stderr, "skillgate approve: %v\n", err)
+		return exitErr
+	}
+	fmt.Fprintf(stdout, "Approved %s (%s) -> %s\n", item.ID, item.Name, item.OriginalPath)
+	return exitOK
+}
+
+func cmdReject(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("reject", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	del := fs.Bool("delete", false, "delete quarantined files")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate reject <id> [--delete]")
+		return exitUsage
+	}
+	id := fs.Arg(0)
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate reject: %v\n", err)
+		return exitErr
+	}
+	st, eng, err := openEngine(cfg, deps, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate reject: %v\n", err)
+		return exitErr
+	}
+	defer st.Close()
+
+	if err := eng.Reject(id, *del); err != nil {
+		fmt.Fprintf(stderr, "skillgate reject: %v\n", err)
+		return exitErr
+	}
+	fmt.Fprintf(stdout, "Rejected %s (delete=%t).\n", id, *del)
+	return exitOK
+}
+
+func cmdDevAllow(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("dev-allow", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	remove := fs.Bool("remove", false, "remove project from dev_allowed_projects")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate dev-allow <project-path> [--remove]")
+		return exitUsage
+	}
+	projectPath := fs.Arg(0)
+
+	_, cfgPath, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate dev-allow: %v\n", err)
+		return exitErr
+	}
+
+	action := "Add"
+	if *remove {
+		action = "Remove"
+	}
+	au := deps.newAuth()
+	if au == nil {
+		fmt.Fprintf(stderr, "skillgate dev-allow: %v\n", auth.ErrAuthUnavailable)
+		return exitErr
+	}
+	if err := au.Verify(fmt.Sprintf("SkillGate: %s dev-allow project %q", action, projectPath)); err != nil {
+		fmt.Fprintf(stderr, "skillgate dev-allow: %v\n", err)
+		return exitErr
+	}
+
+	if *remove {
+		err = cfg.RemoveDevAllowed(projectPath)
+	} else {
+		err = cfg.AddDevAllowed(projectPath)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate dev-allow: %v\n", err)
+		return exitErr
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		fmt.Fprintf(stderr, "skillgate dev-allow: %v\n", err)
+		return exitErr
+	}
+	if *remove {
+		fmt.Fprintf(stdout, "Removed %s from dev_allowed_projects.\n", projectPath)
+	} else {
+		fmt.Fprintf(stdout, "Added %s to dev_allowed_projects.\n", projectPath)
+	}
+	return exitOK
+}
+
+func cmdAudit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	staticOnly := fs.Bool("static-only", false, "run Stage 1 static analysis only (skip LLM)")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate audit <path> [--static-only]")
+		return exitUsage
+	}
+	target := fs.Arg(0)
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate audit: %v\n", err)
+		return exitErr
+	}
+
+	var (
+		hashRes      artifact.HashResult
+		scanRes      scanner.ScanResult
+		llmVerdict   auditor.LLMVerdict
+		finalVerdict scanner.Verdict
+	)
+
+	if *staticOnly {
+		hashRes, err = artifact.HashTree(target, cfg.AllowlistedSymlinkRoots)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate audit: %v\n", err)
+			return exitErr
+		}
+		scanRes, err = scanner.ScanDir(target, cfg.AllowlistedDomains, hashRes)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate audit: %v\n", err)
+			return exitErr
+		}
+		finalVerdict = scanRes.Floor
+	} else {
+		var aud *auditor.Auditor
+		if deps.newAuditor != nil {
+			aud = deps.newAuditor(cfg)
+		}
+		eng := engine.New(cfg, nil, aud, nil, nil, nil)
+		hashRes, scanRes, llmVerdict, finalVerdict, err = eng.AuditDirectory(context.Background(), target, false)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate audit: %v\n", err)
+			return exitErr
+		}
+	}
+
+	fmt.Fprintf(stdout, "Verdict: %s\n", finalVerdict)
+	fmt.Fprintf(stdout, "SHA-256: %s\n", hashRes.SHA256)
+	fmt.Fprintf(stdout, "Floor:   %s\n", scanRes.Floor)
+	if len(scanRes.Findings) > 0 {
+		fmt.Fprintln(stdout, "Findings:")
+		for _, f := range scanRes.Findings {
+			fmt.Fprintf(stdout, "  - [%s] %s (%s): %s\n", f.Severity, f.RuleID, f.Path, f.Message)
+		}
+	}
+	if !*staticOnly && llmVerdict.Summary != "" {
+		fmt.Fprintf(stdout, "LLM:     %s (%s)\n", llmVerdict.Verdict, llmVerdict.Summary)
+	}
+
+	switch finalVerdict {
+	case scanner.VerdictClean:
+		return exitOK
+	case scanner.VerdictBlocked:
+		return exitBlocked
+	default:
+		return exitReview
+	}
+}
+
+func cmdDaemon(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "Usage: skillgate daemon <run|start|stop|restart|logs|status>")
+		return exitUsage
+	}
+	sub := args[0]
+
+	homeDir, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate daemon %s: %v\n", sub, err)
+		return exitErr
+	}
+
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	serviceTarget := fmt.Sprintf("%s/%s", domain, watcher.LaunchAgentLabel)
+	plistPath := filepath.Join(homeDir, "Library", "LaunchAgents", watcher.LaunchAgentLabel+".plist")
+	logPath := filepath.Join(cfg.StateDir, "logs", "daemon.log")
+	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
+
+	switch sub {
+	case "run":
+		suppress := watcher.NewSuppressSet()
+		supFn := func(path string) {
+			suppress.Add(path, watcherSuppressTTL)
+		}
+		st, eng, err := openEngine(cfg, deps, supFn)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon run: %v\n", err)
+			return exitErr
+		}
+		defer st.Close()
+
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := deps.runDaemon(ctx, cfg, eng, suppress); err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon run: %v\n", err)
+			return exitErr
+		}
+		return exitOK
+
+	case "start":
+		if err := deps.runLaunchctl("bootstrap", domain, plistPath); err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon start: %v\n", err)
+			return exitErr
+		}
+		fmt.Fprintln(stdout, "Daemon started.")
+		return exitOK
+
+	case "stop":
+		au := deps.newAuth()
+		if au == nil {
+			fmt.Fprintf(stderr, "skillgate daemon stop: %v\n", auth.ErrAuthUnavailable)
+			return exitErr
+		}
+		if err := au.Verify("SkillGate: stop background daemon"); err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon stop: %v\n", err)
+			return exitErr
+		}
+		if err := deps.runLaunchctl("bootout", serviceTarget); err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon stop: %v\n", err)
+			return exitErr
+		}
+		fmt.Fprintln(stdout, "Daemon stopped.")
+		return exitOK
+
+	case "restart":
+		if err := deps.runLaunchctl("kickstart", "-k", serviceTarget); err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon restart: %v\n", err)
+			return exitErr
+		}
+		fmt.Fprintln(stdout, "Daemon restarted.")
+		return exitOK
+
+	case "logs":
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate daemon logs: %v\n", err)
+			return exitErr
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) > daemonLogTailLines {
+			lines = lines[len(lines)-daemonLogTailLines:]
+		}
+		if len(lines) > 0 && !(len(lines) == 1 && lines[0] == "") {
+			fmt.Fprintln(stdout, strings.Join(lines, "\n"))
+		}
+		return exitOK
+
+	case "status":
+		resp, err := deps.ipcCall(sockPath, ipc.Request{Op: ipc.OpStatus}, ipcStatusTimeout)
+		if err != nil || !resp.OK {
+			fmt.Fprintln(stdout, "stopped")
+			return exitOK
+		}
+		fmt.Fprintf(stdout, "running (trusted=%d, pending=%d)\n", resp.Trusted, resp.Pending)
+		return exitOK
+
+	default:
+		fmt.Fprintf(stderr, "skillgate daemon: unknown subcommand %q\n", sub)
+		return exitUsage
+	}
+}
+
+func cmdHooks(args []string, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "Usage: skillgate hooks <install|uninstall|status>")
+		return exitUsage
+	}
+	sub := args[0]
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate hooks %s: %v\n", sub, err)
+		return exitErr
+	}
+
+	switch sub {
+	case "install":
+		binPath, err := deps.binPath()
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate hooks install: %v\n", err)
+			return exitErr
+		}
+		modified, err := deps.installHooks(cfg, binPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate hooks install: %v\n", err)
+			return exitErr
+		}
+		syncHookConfigState(cfg, modified, deps)
+		if len(modified) == 0 {
+			fmt.Fprintln(stdout, "All harness hooks are already up to date.")
+		} else {
+			fmt.Fprintf(stdout, "Installed hooks in: %s\n", strings.Join(modified, ", "))
+		}
+		return exitOK
+
+	case "uninstall":
+		au := deps.newAuth()
+		if au == nil {
+			fmt.Fprintf(stderr, "skillgate hooks uninstall: %v\n", auth.ErrAuthUnavailable)
+			return exitErr
+		}
+		if err := au.Verify("SkillGate: uninstall harness hooks"); err != nil {
+			fmt.Fprintf(stderr, "skillgate hooks uninstall: %v\n", err)
+			return exitErr
+		}
+		modified, err := deps.uninstallHooks(cfg)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate hooks uninstall: %v\n", err)
+			return exitErr
+		}
+		syncHookConfigState(cfg, modified, deps)
+		if len(modified) == 0 {
+			fmt.Fprintln(stdout, "No SkillGate hooks found to remove.")
+		} else {
+			fmt.Fprintf(stdout, "Removed SkillGate hooks from: %s\n", strings.Join(modified, ", "))
+		}
+		return exitOK
+
+	case "status":
+		statuses, err := deps.statusHooks(cfg)
+		if err != nil {
+			fmt.Fprintf(stderr, "skillgate hooks status: %v\n", err)
+			return exitErr
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "HARNESS\tSTATUS\tPATH")
+		for _, s := range statuses {
+			state := "missing"
+			switch {
+			case s.Error != "":
+				state = "error: " + s.Error
+			case s.Installed:
+				state = "installed"
+			case s.Exists:
+				state = "not installed"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", s.Harness, state, s.Path)
+		}
+		_ = tw.Flush()
+		return exitOK
+
+	default:
+		fmt.Fprintf(stderr, "skillgate hooks: unknown subcommand %q\n", sub)
+		return exitUsage
+	}
+}
+
+func syncHookConfigState(cfg config.Config, modified []string, deps cliDeps) {
+	if len(modified) == 0 {
+		return
+	}
+	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
+	if deps.ipcCall != nil {
+		for _, p := range modified {
+			_, _ = deps.ipcCall(sockPath, ipc.Request{Op: ipc.OpSuppress, Path: p}, ipcSuppressTimeout)
+		}
+	}
+	dbPath := filepath.Join(cfg.StateDir, "trust.db")
+	if _, statErr := os.Stat(dbPath); statErr != nil {
+		return
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	for _, p := range modified {
+		data, rErr := os.ReadFile(p)
+		if rErr != nil {
+			continue
+		}
+		sha, hErr := artifact.HashSharedHookSubtree(p)
+		if hErr != nil {
+			continue
+		}
+		_ = st.PutConfigSnapshot(p, sha, string(data))
+	}
+}
+
+func cmdHook(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "Usage: skillgate hook <harness>")
+		return exitUsage
+	}
+	harness := args[0]
+
+	_, _, cfg, err := loadConfigAndPaths(deps)
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate hook: %v\n", err)
+		return exitUsage
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes))
+	if err != nil {
+		fmt.Fprintf(stderr, "skillgate hook: read stdin: %v\n", err)
+		return exitUsage
+	}
+
+	var st *store.Store
+	dbPath := filepath.Join(cfg.StateDir, "trust.db")
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		if opened, openErr := store.Open(dbPath); openErr == nil {
+			st = opened
+			defer st.Close()
+		}
+	}
+
+	sockPath := filepath.Join(cfg.StateDir, "skillgate.sock")
+	dec, evalErr := hooks.HandleEvent(harness, raw, cfg, st, sockPath)
+	if !dec.Allow {
+		reason := dec.Reason
+		if reason == "" && evalErr != nil {
+			reason = evalErr.Error()
+		}
+		if strings.EqualFold(harness, "cursor") {
+			payload := map[string]string{
+				"permission":   "deny",
+				"userMessage":  reason,
+				"agentMessage": reason,
+			}
+			if encoded, mErr := json.Marshal(payload); mErr == nil {
+				fmt.Fprintf(stdout, "%s\n", encoded)
+			}
+		}
+		fmt.Fprintf(stderr, "%s\n", reason)
+		return exitUsage
+	}
+	if evalErr != nil {
+		fmt.Fprintf(stderr, "skillgate hook: %v\n", evalErr)
+		return exitErr
+	}
+	if dec.Warning != "" {
+		fmt.Fprintf(stdout, "%s\n", dec.Warning)
+	}
+	return exitOK
+}
